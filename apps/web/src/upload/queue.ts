@@ -15,6 +15,8 @@ export interface UploadItem {
   progress: number;
   error?: string;
   assetId?: string;
+  /** Bytes of this file sent over the network in this run: stored parts (a resume) and duplicates don't count, a part retry takes its bytes back. */
+  sent?: number;
   /** Set on the file a quota or daily cap refused and on every file stopped behind it. */
   block?: UploadBlock;
   /** Google Takeout: builds the metadata sent with this file's check call (read when the file is reached, not up front). */
@@ -29,6 +31,8 @@ export interface QueueDeps {
   fileConcurrency?: number;
   partConcurrency?: number;
   maxAttempts?: number;
+  /** Clock for the batch's elapsed time; tests pass a fake. */
+  now?: () => number;
 }
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -69,6 +73,15 @@ export interface Summary {
   active: boolean;
   /** 0..1 over all files, by bytes. */
   progress: number;
+  /** Bytes over all files, and how many of them are settled (what `progress` counts: finished files in full, uploading ones by progress). */
+  bytesTotal: number;
+  bytesSettled: number;
+  /** Bytes actually sent over the network by the files in the list (duplicates and resumed parts excluded). */
+  bytesSent: number;
+  /** Failed files a quota or daily cap did not cause: the ones "Retry failed" queues again. */
+  retryable: number;
+  /** Time the batch spent active, up to its end: only final once `active` is false. Zero when the clock is unknown. */
+  elapsedMs: number;
 }
 
 export class UploadQueue {
@@ -82,12 +95,17 @@ export class UploadQueue {
   private readonly fileLimit: number;
   private readonly maxAttempts: number;
   private readonly delay: (attempt: number) => Promise<void>;
+  private readonly now: () => number;
+  // Active time of the batch: summed over its active stretches so a retry from idle neither loses the earlier time nor counts the idle gap.
+  private activeMs = 0;
+  private activeSince: number | null = null;
 
   constructor(private deps: QueueDeps) {
     this.fileLimit = deps.fileConcurrency ?? 2;
     this.parts = new Semaphore(deps.partConcurrency ?? 3);
     this.maxAttempts = deps.maxAttempts ?? 4;
     this.delay = deps.delay ?? defaultDelay;
+    this.now = deps.now ?? Date.now;
   }
 
   // useSyncExternalStore contract: subscribe + a stable snapshot between changes.
@@ -105,6 +123,7 @@ export class UploadQueue {
 
   /** `takeoutOf`: for a Google Takeout import, how to build the metadata that travels with each file (see `takeout.ts`). */
   add(files: File[], takeoutOf?: (f: File) => Promise<CheckRequest["takeout"]>) {
+    if (this.items.length === 0) this.activeMs = 0; // a new batch from an empty tray; files added mid-batch extend the same one
     for (const file of files) {
       this.items.push({
         id: this.nextId++,
@@ -136,6 +155,15 @@ export class UploadQueue {
     this.pump();
   }
 
+  /** Queue every failed file again except the ones a quota or daily cap refused (`retryBlocked` owns those). */
+  retryFailed() {
+    this.items = this.items.map((i) =>
+      i.status === "failed" && !i.block ? { ...i, status: "queued", progress: 0, error: undefined } : i,
+    );
+    this.emit();
+    this.pump();
+  }
+
   /** Drop finished entries (done, duplicate, failed, stopped) from the list. */
   clearFinished() {
     this.items = this.items.filter((i) => !FINISHED.includes(i.status));
@@ -147,10 +175,21 @@ export class UploadQueue {
   }
 
   summary(): Summary {
-    return summarize(this.items);
+    return { ...summarize(this.items), elapsedMs: this.elapsedMs() };
+  }
+
+  /** Active time of the batch so far (final once it ends). */
+  elapsedMs() {
+    return this.activeMs + (this.activeSince === null ? 0 : this.now() - this.activeSince);
   }
 
   private emit() {
+    const active = this.active;
+    if (active && this.activeSince === null) this.activeSince = this.now();
+    else if (!active && this.activeSince !== null) {
+      this.activeMs += this.now() - this.activeSince;
+      this.activeSince = null;
+    }
     // Items are mutated copy-on-write in patch(), so a shallow copy is a valid new snapshot.
     this.snapshot = [...this.items];
     this.listeners.forEach((l) => l());
@@ -207,11 +246,15 @@ export class UploadQueue {
       }
       const have = new Map<number, number>(); // bytes sent per part, for the progress bar
       const partLen = (n: number) => Math.min(check.part_size, file.size - (n - 1) * check.part_size);
-      for (const d of check.uploaded) have.set(d.number, partLen(d.number));
+      let resumed = 0;
+      for (const d of check.uploaded) {
+        have.set(d.number, partLen(d.number));
+        resumed += partLen(d.number);
+      }
       const report = () => {
-        let sent = 0;
-        have.forEach((v) => (sent += v));
-        set({ status: "uploading", progress: Math.min(1, sent / file.size) });
+        let held = 0;
+        have.forEach((v) => (held += v));
+        set({ status: "uploading", progress: Math.min(1, held / file.size), sent: Math.max(0, held - resumed) });
       };
       report();
       const etags: DonePart[] = [...check.uploaded];
@@ -275,16 +318,20 @@ function blockOf(e: unknown): UploadBlock | null {
 }
 
 export function summarize(items: readonly UploadItem[]): Summary {
-  let done = 0, duplicate = 0, failed = 0, stopped = 0, bytes = 0, got = 0;
+  let done = 0, duplicate = 0, failed = 0, stopped = 0, retryable = 0, bytes = 0, got = 0, sent = 0;
   let blocked: UploadBlock | null = null;
   for (const i of items) {
     if (i.status === "done") done++;
     else if (i.status === "duplicate") duplicate++;
-    else if (i.status === "failed") failed++;
+    else if (i.status === "failed") {
+      failed++;
+      if (!i.block) retryable++;
+    }
     else if (i.status === "stopped") stopped++;
     if (i.block && (i.status === "failed" || i.status === "stopped")) blocked ??= i.block;
     bytes += i.file.size;
     got += i.file.size * (FINISHED.includes(i.status) ? 1 : i.status === "uploading" ? i.progress : 0);
+    sent += i.sent ?? 0;
   }
   const finished = done + duplicate + failed + stopped;
   return {
@@ -297,5 +344,25 @@ export function summarize(items: readonly UploadItem[]): Summary {
     blocked,
     active: finished < items.length,
     progress: bytes ? got / bytes : 1,
+    bytesTotal: bytes,
+    bytesSettled: got,
+    bytesSent: sent,
+    retryable,
+    elapsedMs: 0,
   };
+}
+
+/**
+ * The tray's order: while the batch runs, files in flight first (sending before reading), then queued, then finished;
+ * once it is over, failed files first so they are the first thing seen. Stable within each group, one pass.
+ */
+export function orderItems(items: readonly UploadItem[], active: boolean): UploadItem[] {
+  const groups: UploadItem[][] = [[], [], [], [], []];
+  for (const i of items) {
+    let g: number;
+    if (active) g = i.status === "uploading" ? 0 : i.status === "hashing" || i.status === "checking" ? 1 : i.status === "queued" ? 2 : 3;
+    else g = i.status === "failed" ? 0 : i.status === "stopped" ? 1 : 3;
+    groups[g]!.push(i);
+  }
+  return groups.flat();
 }

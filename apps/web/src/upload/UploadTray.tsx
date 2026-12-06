@@ -1,34 +1,62 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Check, ChevronDown, ChevronUp, CircleAlert } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { api, type MyUsage } from "../api";
 import { blockText, limitsLine, meters, warningFor } from "../limitsText";
 import { cn } from "../ui/cn";
 import { useUploads } from "./UploadProvider";
-import type { UploadItem } from "./queue";
+import { orderItems, type UploadItem } from "./queue";
+import { useUploadStats } from "./useUploadStats";
+import { bytesLabel } from "../adminText";
+import { countsLine, finishLine, progressLine, rowLabel, stallNotice, tabTitle, uploadingTitle } from "../uploadText";
 
-const MB = 1024 * 1024;
-const size = (n: number) => (n >= MB ? `${(n / MB).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+const small = "h-8 rounded-full px-3 text-[0.8125rem] font-medium text-muted hover:bg-surface hover:text-fg";
 
-function label(i: UploadItem): string {
-  switch (i.status) {
-    case "queued":
-      return "Waiting";
-    case "hashing":
-      return `Reading ${Math.round(i.progress * 100)}%`;
-    case "checking":
-      return "Checking";
-    case "uploading":
-      return `Uploading ${Math.round(i.progress * 100)}%`;
-    case "done":
-      return "Added to library";
-    case "duplicate":
-      return "Already in library";
-    case "failed":
-      return `Failed: ${i.error ?? "upload error"}`;
-    case "stopped":
-      return "Not started";
-  }
+const barClass =
+  "block w-full appearance-none overflow-hidden rounded-full bg-surface [&::-moz-progress-bar]:bg-accent [&::-webkit-progress-bar]:bg-surface [&::-webkit-progress-value]:bg-accent [&::-webkit-progress-value]:transition-[width] [&::-webkit-progress-value]:duration-300";
+
+/** One file. Memoized: items are copy-on-write, so with ~2,000 rows only the ones whose progress changed render again. */
+const Row = memo(function Row({ item: i, onRetry }: { item: UploadItem; onRetry: (id: number) => void }) {
+  const running = i.status === "hashing" || i.status === "uploading";
+  return (
+    <li className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-4 py-2 text-[0.8125rem] last:border-b-0">
+      <span className="min-w-0 flex-1 truncate" title={i.file.name}>
+        {i.file.name}
+      </span>
+      <span className="shrink-0 text-muted tabular-nums">{bytesLabel(i.file.size)}</span>
+      <span
+        className={cn(
+          "inline-flex min-w-0 max-w-[45%] items-center gap-1 truncate text-muted tabular-nums",
+          i.status === "failed" && "text-danger",
+          i.status === "done" && "text-accent",
+        )}
+      >
+        {i.status === "done" && <Check className="size-3.5" aria-hidden="true" />}
+        {i.status === "failed" && <CircleAlert className="size-3.5" aria-hidden="true" />}
+        {rowLabel(i)}
+      </span>
+      {i.status === "failed" && !i.block && (
+        <button type="button" className={small} onClick={() => onRetry(i.id)}>
+          Retry
+        </button>
+      )}
+      {running && <progress className={cn(barClass, "h-[3px]")} max={1} value={i.progress} aria-label={`${i.file.name} progress`} />}
+    </li>
+  );
+});
+
+/** While a batch runs the tab title carries its progress, so it can be watched from another tab. */
+function useTabTitle(active: boolean, progress: number) {
+  const pct = Math.floor(progress * 100 + 1e-6); // 0.29 * 100 is 28.999…
+  useEffect(() => {
+    if (!active) return;
+    const base = document.title;
+    const mine = tabTitle(pct, base);
+    document.title = mine;
+    return () => {
+      if (document.title === mine) document.title = base; // not if a page set its own title meanwhile
+    };
+  }, [active, pct]);
 }
 
 /** The account's limits while a batch runs, read when it starts and again when it finishes. Null without limits. */
@@ -54,18 +82,22 @@ export function UploadTray() {
   const [open, setOpen] = useState(true);
   const reduce = useReducedMotion();
   const usage = useUsage(summary.active, items.length > 0);
+  const stats = useUploadStats(queue, summary.active);
+  const ordered = useMemo(() => orderItems(items, summary.active), [items, summary.active]);
+  useTabTitle(summary.active, summary.progress);
+  const retryOne = useCallback((id: number) => queue.retry(id), [queue]);
   if (items.length === 0) return null;
 
-  const parts = [`${summary.finished - summary.stopped} of ${summary.total} processed`];
-  if (summary.duplicate) parts.push(`${summary.duplicate} already in library`);
-  if (summary.failed) parts.push(`${summary.failed} failed`);
-  if (summary.stopped) parts.push(`${summary.stopped} not started`);
+  // Files are being read but none is sending yet.
+  const reading = !items.some((i) => i.status === "uploading") && items.some((i) => i.status === "hashing");
+  const counts = countsLine(summary);
+  const stall = summary.active ? stallNotice(stats.offline, stats.idleMs) : null;
+  const finish = summary.active ? null : finishLine(summary.bytesSent, summary.elapsedMs);
   const m = usage ? meters(usage) : null;
   const line = usage ? limitsLine(usage) : null;
   const warnings = [warningFor(m?.quota ?? null, "storage"), warningFor(m?.daily ?? null, "daily upload limit")].filter(
     (w): w is string => w !== null,
   );
-  const small = "h-8 rounded-full px-3 text-[0.8125rem] font-medium text-muted hover:bg-surface hover:text-fg";
 
   return (
     <motion.section
@@ -78,12 +110,22 @@ export function UploadTray() {
     >
       <header className="flex items-center gap-2 px-4 pt-3 pb-2">
         <div className="min-w-0 flex-1">
-          <strong className="text-[0.9375rem] font-semibold">
-            {summary.active ? "Uploading" : summary.blocked ? "Uploads stopped" : "Uploads finished"}
-          </strong>
-          <div className="truncate text-[0.8125rem] text-muted" role="status">
-            {parts.join(" · ")}
+          {/* The live region holds what changes per file; the per-second speed line below stays out of it. */}
+          <div role="status">
+            <strong className="block text-[0.9375rem] font-semibold">
+              {summary.active ? uploadingTitle(summary) : summary.blocked ? "Uploads stopped" : "Uploads finished"}
+            </strong>
+            {counts && !summary.active && <div className="text-[0.8125rem] text-muted">{counts}</div>}
           </div>
+          {summary.active && (
+            <div className={cn("text-[0.8125rem] tabular-nums", stall ? "text-danger" : "text-muted")}>
+              {stall ?? progressLine(summary, stats.speed, stats.eta, reading)}
+            </div>
+          )}
+          {summary.active && counts && <div className="text-[0.8125rem] text-muted">{counts}</div>}
+          <span className="sr-only" role="status">
+            {stall ? "Uploads appear to be stalled" : ""}
+          </span>
         </div>
         <button type="button" className={small} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
           {open ? <ChevronDown className="inline size-4" aria-hidden="true" /> : <ChevronUp className="inline size-4" aria-hidden="true" />}
@@ -97,12 +139,22 @@ export function UploadTray() {
       </header>
       <div className="px-4 pb-3">
         <progress
-          className="block h-1 w-full appearance-none overflow-hidden rounded-full bg-surface [&::-moz-progress-bar]:bg-accent [&::-webkit-progress-bar]:bg-surface [&::-webkit-progress-value]:bg-accent [&::-webkit-progress-value]:transition-[width] [&::-webkit-progress-value]:duration-300"
+          className={cn(barClass, "h-1")}
           max={1}
           value={summary.progress}
           aria-label="Overall upload progress"
         />
       </div>
+      {(finish || (!summary.active && summary.retryable > 0)) && (
+        <div className="mx-4 mb-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
+          <span className="min-w-40 flex-1 text-muted tabular-nums">{finish}</span>
+          {summary.retryable > 0 && !summary.active && (
+            <button type="button" className="h-8 rounded-full bg-accent px-3 text-[0.8125rem] font-medium text-on-accent" onClick={() => queue.retryFailed()}>
+              Retry {summary.retryable} failed
+            </button>
+          )}
+        </div>
+      )}
       {summary.blocked && (
         <div className="mx-4 mb-3 rounded-xl bg-surface p-3 text-sm" role="alert">
           <strong>{blockText(summary.blocked)}</strong>
@@ -133,29 +185,8 @@ export function UploadTray() {
             transition={{ duration: 0.2 }}
             className="m-0 min-h-0 list-none overflow-y-auto border-t border-line p-0"
           >
-            {items.map((i) => (
-              <li key={i.id} className="flex items-center gap-2 border-b border-line px-4 py-2 text-[0.8125rem] last:border-b-0">
-                <span className="min-w-0 flex-1 truncate" title={i.file.name}>
-                  {i.file.name}
-                </span>
-                <span className="shrink-0 text-muted">{size(i.file.size)}</span>
-                <span
-                  className={cn(
-                    "inline-flex min-w-0 max-w-[45%] items-center gap-1 truncate text-muted",
-                    i.status === "failed" && "text-danger",
-                    i.status === "done" && "text-accent",
-                  )}
-                >
-                  {i.status === "done" && <Check className="size-3.5" aria-hidden="true" />}
-                  {i.status === "failed" && <CircleAlert className="size-3.5" aria-hidden="true" />}
-                  {label(i)}
-                </span>
-                {i.status === "failed" && !i.block && (
-                  <button type="button" className={small} onClick={() => queue.retry(i.id)}>
-                    Retry
-                  </button>
-                )}
-              </li>
+            {ordered.map((i) => (
+              <Row key={i.id} item={i} onRetry={retryOne} />
             ))}
           </motion.ul>
         )}
