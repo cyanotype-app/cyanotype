@@ -1,5 +1,5 @@
 import { Eye, EyeOff, FolderPlus, Merge, MoreHorizontal, Pencil, Search, Trash2, UserRound } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, ApiError, type FaceSuggestion, type Person, type Scope, type Target } from "../api";
 import { useAuth } from "../auth";
@@ -53,7 +53,8 @@ function PersonView({ id }: { id: string }) {
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState<{ target: Target; count: number } | null>(null);
-  const [version, setVersion] = useState(0);
+  // Faces confirmed here ("Yes"): the photos below look again for each one, in place.
+  const [confirmed, setConfirmed] = useState(0);
   const nameCut = useTitleCut(person ? personLabel(person) : "");
 
   const failure = useCallback(
@@ -243,18 +244,18 @@ function PersonView({ id }: { id: string }) {
         </div>
       </Enter>
       <Suggestions
-        key={`${id}-${version}`}
         person={person}
+        // No remount on an answer: the faces still waiting and the photos below stay where they are and are topped up in place.
         onAnswered={(yes) => {
-          if (yes) setVersion((v) => v + 1);
+          if (yes) setConfirmed((n) => n + 1);
           void load(); // the count of suggestions waiting changed either way
         }}
         failure={failure}
         show={show}
       />
       <PersonPhotos
-        key={version}
         person={person}
+        confirmed={confirmed}
         failure={failure}
         show={show}
         onSave={(target, count) => setSaving({ target, count })}
@@ -318,10 +319,20 @@ function Suggestions({
   const [items, setItems] = useState<FaceSuggestion[]>([]);
   const [looking, setLooking] = useState<FaceSuggestion | null>(null);
   const [again, setAgain] = useState(0);
+  // Faces answered here: a read that was under way when one was answered must not bring it back.
+  const answered = useRef(new Set<string>());
   useEffect(() => {
     let live = true;
     api.personSuggestions(person.id).then(
-      (r) => live && setItems(r.items),
+      (r) => {
+        if (!live) return;
+        // Top up in place: the faces on screen keep their spot (nothing jumps under the finger), new ones join at the end.
+        setItems((cur) => {
+          const fresh = new Map(r.items.filter((x) => !answered.current.has(x.face_id)).map((x) => [x.face_id, x]));
+          const kept = cur.filter((x) => fresh.delete(x.face_id));
+          return [...kept, ...fresh.values()];
+        });
+      },
       () => undefined,
     );
     return () => {
@@ -332,8 +343,12 @@ function Suggestions({
     try {
       if (yes) await api.assignFace(s.face_id, { person_id: person.id });
       else await api.rejectFace(s.face_id, person.id);
+      answered.current.add(s.face_id);
+      const left = items.filter((x) => x.face_id !== s.face_id && !answered.current.has(x.face_id)).length;
       setItems((cur) => cur.filter((x) => x.face_id !== s.face_id));
       if (yes) show({ message: `Added to ${personLabel(person)}` });
+      // A Yes changes who looks like the person, and an emptied list may have more behind it: read again, quietly.
+      if (yes || left === 0) setAgain((n) => n + 1);
       onAnswered(yes);
     } catch (e) {
       failure(e, "Couldn’t save your answer.");
@@ -343,6 +358,7 @@ function Suggestions({
   async function notAFace(s: FaceSuggestion) {
     try {
       await api.markNotAFace(s.face_id);
+      answered.current.add(s.face_id);
       setItems((cur) => cur.filter((x) => x.face_id !== s.face_id));
       show({
         message: "Marked as not a face",
@@ -350,7 +366,10 @@ function Suggestions({
           label: "Undo",
           onClick: () => {
             api.unmarkNotAFace(s.face_id).then(
-              () => setAgain((n) => n + 1),
+              () => {
+                answered.current.delete(s.face_id);
+                setAgain((n) => n + 1);
+              },
               (e: unknown) => failure(e, "Couldn’t undo that."),
             );
           },
@@ -417,6 +436,7 @@ function Suggestions({
  */
 function PersonPhotos({
   person,
+  confirmed,
   failure,
   show,
   onChanged,
@@ -424,6 +444,8 @@ function PersonPhotos({
   onSave,
 }: {
   person: Person;
+  /** How many suggested faces were confirmed on this page: each one is a reason to look again. */
+  confirmed: number;
   failure: (e: unknown, what: string) => void;
   show: (t: { message: string; tone?: "error"; action?: { label: string; onClick: () => void } }) => void;
   onChanged: () => Promise<void>;
@@ -458,7 +480,7 @@ function PersonPhotos({
     <ScopePhotos
       view={view}
       scope={scope}
-      changed={`${person.photos}/${person.faces}`}
+      changed={`${person.photos}/${person.faces}/${confirmed}`}
       words={photosWord}
       slideshowTitle={personLabel(person)}
       empty={`Photos where ${personLabel(person)} is found appear here.`}
