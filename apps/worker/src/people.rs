@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cyanotype_core::{jobs, metrics, people};
+use cyanotype_core::{faces::Model, jobs, metrics, people};
 
 use crate::{faces, handlers::Ctx};
 
@@ -17,7 +17,7 @@ const EVERY: Duration = Duration::from_secs(20);
 /// How often owners whose faces were stored before People existed are asked for a first run.
 const ASK_EVERY: Duration = Duration::from_secs(3600);
 
-pub async fn run_loop(ctx: Arc<Ctx>) {
+pub async fn run_loop(ctx: Arc<Ctx>, model: &'static Model) {
     let foreground: Vec<&str> = faces::foreground_kinds().collect();
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -50,7 +50,7 @@ pub async fn run_loop(ctx: Arc<Ctx>) {
         };
         let Some((owner, requested)) = due else { continue };
         let started = Instant::now();
-        let result = people::run(&ctx.db, owner).await;
+        let result = people::run(&ctx.db, owner, model).await;
         let m = metrics::global();
         m.histogram("people.run_ms", started.elapsed().as_secs_f64() * 1000.0, &[]);
         match &result {

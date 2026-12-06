@@ -1,5 +1,6 @@
-//! Faces in photos: where they are (YuNet), and a fingerprint of each (SFace), both ONNX models run in-process with ONNX
-//! Runtime, like the search models in `cyanotype-clip`. No Python, no network at runtime.
+//! Faces in photos: where they are (YuNet), and a fingerprint of each (SFace, or one of the opt-in ArcFace networks: see
+//! [`RecognizerSpec`]), both ONNX models run in-process with ONNX Runtime, like the search models in `cyanotype-clip`. No Python,
+//! and no network here (the worker downloads the opt-in weights, `apps/worker/src/face_download.rs`).
 //!
 //! A photo goes through [`Engine::analyse`]: the detector finds faces and five landmarks each, every face worth a fingerprint is
 //! aligned to the 112 x 112 ArcFace template ([`align`]) and the recognizer turns the crop into 128 numbers. Faces the
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-pub use sface::{DIM, Recognizer, preprocess};
+pub use sface::{DIM, Input, Recognizer, RecognizerSpec, preprocess, preprocess_as};
 pub use yunet::{Detection, Detector, DetectorConfig, Level, Plan, decode, iou, nms, plan, to_image};
 
 /// File names in the models directory (`models/faces.lock`).
@@ -81,7 +82,7 @@ impl Default for EngineConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
     pub detection: Detection,
-    /// Unit-length, [`DIM`] values; `None` when the face was too small to fingerprint.
+    /// Unit-length, the recognizer's `dim` values; `None` when the face was too small to fingerprint.
     pub embedding: Option<Vec<f32>>,
 }
 
@@ -93,11 +94,21 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Load both models from `dir`.
+    /// Load both models from `dir` (YuNet and SFace).
     pub fn load(dir: &Path, cfg: EngineConfig) -> Result<Self> {
+        Self::load_with(
+            &dir.join(DETECTOR_FILE),
+            &dir.join(RECOGNIZER_FILE),
+            RecognizerSpec::SFACE,
+            cfg,
+        )
+    }
+
+    /// Load the detector and a recognizer of any family from their files.
+    pub fn load_with(detector: &Path, recognizer: &Path, spec: RecognizerSpec, cfg: EngineConfig) -> Result<Self> {
         Ok(Self {
-            detector: Detector::load(&dir.join(DETECTOR_FILE), cfg.threads, cfg.detector)?,
-            recognizer: Recognizer::load(&dir.join(RECOGNIZER_FILE), cfg.threads)?,
+            detector: Detector::load(detector, cfg.threads, cfg.detector)?,
+            recognizer: Recognizer::load_with(recognizer, cfg.threads, spec)?,
             cfg,
         })
     }

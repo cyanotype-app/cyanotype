@@ -586,6 +586,14 @@ progress (`faces`). The worker's memory limit already covers it (`docs/faces.md`
 the privacy section of `docs/faces.md` first. Names you give people are stored there too and are not in the recovery manifests. `dc run --rm reindex faces delete` (dry run; add `--apply`) removes all of it again, people and names included; unset `FACES_ENABLED`
 and restart the worker first.
 
+**A better recognizer, opt in.** `FACES_RECOGNIZER=arcface-mbf` (14 MB, about twice as fast as the default) or `arcface-r50` (174 MB, most accurate) swaps SFace for an InsightFace ArcFace network
+(`docs/faces.md`, "Better recognizers, opt in"). Those weights are licensed for **non-commercial research use only**, so they are never in the images and nothing ships them: set
+`FACES_ACCEPT_INSIGHTFACE_LICENSE=1` as well (the `worker` and `assets` services refuse to start without it, and refuse an unknown `FACES_RECOGNIZER`), put both in `.env.prod` and redeploy. The
+worker downloads the one you chose from Hugging Face on its first faces job, checks it against the sha256 pinned in `apps/worker/src/face_download.rs` and keeps it in the `faces_models` volume
+(`/var/lib/cyanotype/models/faces`, `FACES_DOWNLOAD_DIR`; the volume is empty until you opt in), so the host needs outbound HTTPS to `huggingface.co` and its CDN once. If the download fails the worker logs
+an error and tries again later (nothing else waits for it). Migration 0039 only adds two empty indexes. Switching scans every photo again in the background and keeps people, names and corrections;
+set `FACES_RECOGNIZER` back (or unset it) to return.
+
 ## Dogs and cats in photos (on by default)
 
 Finding the dogs and cats in photos (`docs/pets.md`: a Pets view, the words "dog" and "cat" in a search, a pets filter and smart-album rule) is **on**: it needs nothing from

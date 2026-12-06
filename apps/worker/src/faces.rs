@@ -17,16 +17,16 @@ use std::{
 
 use anyhow::{Context, Result};
 use cyanotype_core::{
-    faces::{self as store, NewFace},
+    faces::{self as store, Model, NewFace},
     jobs, keys, metrics,
 };
-use cyanotype_faces::{Engine, EngineConfig, Face};
+use cyanotype_faces::{Engine, EngineConfig, Face, RecognizerSpec};
 use tokio::sync::Semaphore;
 use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::{
-    finish,
+    face_download, finish,
     handlers::{Ctx, Outcome, Permanent},
 };
 
@@ -37,6 +37,15 @@ const MAX_PREVIEW_BYTES: u64 = 16 << 20;
 /// 112 x 112 crop. The highest process peak measured over the bake-off photos, with the models loaded (docs/faces.md), is
 /// what the figure is read from.
 pub const TRANSIENT_BYTES: u64 = 96 << 20;
+/// ArcFace ResNet-50 keeps about 200 MB more resident than SFace once it has scanned (311 MB against 113 MB, 174 MB of weights: docs/faces.md,
+/// "Cost: time and memory"), and the worker's limit was sized for SFace's. The models are outside the byte budget, so a job holds that
+/// difference on top of [`TRANSIENT_BYTES`] while it runs, and the model is dropped sooner when idle (`R50_IDLE_UNLOAD`).
+const R50_TRANSIENT_BYTES: u64 = (96 + 200) << 20;
+/// The same, for the same reason: 285 MB resident for nothing is too much to keep for five quiet minutes next to the search models.
+const R50_IDLE_UNLOAD: Duration = Duration::from_secs(60);
+/// How long the faces loop waits after a failed download of the model, doubling up to the maximum.
+const DOWNLOAD_PAUSE: Duration = Duration::from_secs(60);
+const DOWNLOAD_PAUSE_MAX: Duration = Duration::from_secs(900);
 /// How long the models stay loaded with nothing to scan.
 const IDLE_UNLOAD: Duration = Duration::from_secs(300);
 /// How often the sweep that queues unscanned photos runs.
@@ -49,10 +58,32 @@ pub fn model_dir() -> PathBuf {
     cyanotype_faces::model_dir()
 }
 
-/// Are the model files installed? A dev checkout that skipped `scripts/fetch-models.sh` runs without scanning faces, and its
-/// `faces` jobs stay queued.
-pub fn model_installed() -> bool {
-    cyanotype_faces::models_installed(&model_dir())
+/// Is what the model needs in the image installed? The detector always, SFace's weights too; the opt-in recognizers are downloaded on first
+/// use, so there is nothing to look for. A dev checkout that skipped `scripts/fetch-models.sh` runs without scanning faces, and its `faces`
+/// jobs stay queued.
+pub fn model_installed(m: &Model) -> bool {
+    let dir = model_dir();
+    dir.join(cyanotype_faces::DETECTOR_FILE).exists() && (m.insightface || dir.join(m.recognizer_file).exists())
+}
+
+fn spec(m: &Model) -> RecognizerSpec {
+    RecognizerSpec {
+        input: match m.input {
+            store::Input::Raw255 => cyanotype_faces::Input::Raw255,
+            store::Input::Signed => cyanotype_faces::Input::Signed,
+        },
+        dim: m.dim,
+    }
+}
+
+/// What a face job holds of the byte budget, by model: the decoded preview and the detector's input are the same for all of them, the
+/// recognizer's activations are not (docs/faces.md, "Cost: time and memory").
+pub fn transient_bytes(m: &Model) -> u64 {
+    if m.setting == "arcface-r50" {
+        R50_TRANSIENT_BYTES
+    } else {
+        TRANSIENT_BYTES
+    }
 }
 
 /// The settings the bake-off chose (docs/faces.md, "Settings").
@@ -65,16 +96,52 @@ pub fn config(threads: usize) -> EngineConfig {
 
 /// The (lazily loaded) networks.
 pub struct Finder {
+    /// The recognizer this worker runs (`FACES_RECOGNIZER`, resolved once at start).
+    pub model: &'static Model,
     threads: usize,
     engine: Mutex<Option<(Arc<Engine>, Instant)>>,
+    /// The downloaded weights were checked this run (an opt-in model only): hashed once per process, not per load.
+    verified: std::sync::atomic::AtomicBool,
+    /// Where an opt-in model's weights are kept, when not `FACES_DOWNLOAD_DIR` (tests).
+    download_dir: Option<PathBuf>,
 }
 
 impl Finder {
-    pub fn new(threads: usize) -> Self {
+    pub fn new(threads: usize, model: &'static Model) -> Self {
         Self {
+            model,
             threads,
             engine: Mutex::new(None),
+            verified: std::sync::atomic::AtomicBool::new(false),
+            download_dir: None,
         }
+    }
+
+    /// The recognizer's weights, there and verified: SFace's are in the image, an opt-in model's are downloaded (first use) and checked.
+    /// An error is for the caller to log and try again later; it never panics.
+    async fn weights(&self) -> Result<PathBuf> {
+        let m = self.model;
+        let Some(pin) = face_download::pin(m) else {
+            return Ok(model_dir().join(m.recognizer_file));
+        };
+        let path = self
+            .download_dir
+            .clone()
+            .unwrap_or_else(face_download::download_dir)
+            .join(m.recognizer_file);
+        if !self.verified.load(std::sync::atomic::Ordering::Acquire) {
+            face_download::ensure(&pin, &path).await?;
+            self.verified.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(path)
+    }
+
+    /// Are the weights ready to load? Before a job is claimed, so that a failed download costs the jobs no attempts.
+    async fn ready(&self) -> Result<()> {
+        if self.loaded() {
+            return Ok(());
+        }
+        self.weights().await.map(|_| ())
     }
 
     async fn engine(&self) -> Result<Arc<Engine>> {
@@ -82,14 +149,23 @@ impl Finder {
             *used = Instant::now();
             return Ok(e.clone());
         }
-        let threads = self.threads;
+        let recognizer = self.weights().await?;
+        let (threads, spec) = (self.threads, spec(self.model));
         let started = Instant::now();
-        let e = tokio::task::spawn_blocking(move || Engine::load(&model_dir(), config(threads)))
-            .await
-            .context("face model load task panicked")??;
+        let e = tokio::task::spawn_blocking(move || {
+            Engine::load_with(
+                &model_dir().join(cyanotype_faces::DETECTOR_FILE),
+                &recognizer,
+                spec,
+                config(threads),
+            )
+        })
+        .await
+        .context("face model load task panicked")??;
         let load_ms = started.elapsed().as_millis() as u64;
-        tracing::info!(model = store::MODEL, threads, load_ms, "face models loaded");
-        metrics::global().histogram("faces.model_load_ms", load_ms as f64, &[("model", store::MODEL)]);
+        let model = self.model.name;
+        tracing::info!(model, threads, load_ms, "face models loaded");
+        metrics::global().histogram("faces.model_load_ms", load_ms as f64, &[("model", model)]);
         let e = Arc::new(e);
         *self.engine.lock().unwrap_or_else(|p| p.into_inner()) = Some((e.clone(), Instant::now()));
         Ok(e)
@@ -97,7 +173,12 @@ impl Finder {
 
     fn unload_if_idle(&self) {
         let mut guard = self.engine.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.as_ref().is_some_and(|(_, used)| used.elapsed() >= IDLE_UNLOAD) {
+        let idle = if self.model.setting == "arcface-r50" {
+            R50_IDLE_UNLOAD
+        } else {
+            IDLE_UNLOAD
+        };
+        if guard.as_ref().is_some_and(|(_, used)| used.elapsed() >= idle) {
             *guard = None;
             tracing::info!("face models unloaded after a quiet spell");
             drop(guard);
@@ -128,11 +209,16 @@ pub(crate) fn foreground_kinds() -> impl Iterator<Item = &'static str> {
 pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker, busy: Arc<Semaphore>) {
     let foreground: Vec<&str> = foreground_kinds().collect();
     let mut last_sweep: Option<Instant> = None;
+    let mut download_pause = DOWNLOAD_PAUSE;
     loop {
-        metrics::global().gauge("faces.model_loaded", if finder.loaded() { 1.0 } else { 0.0 }, &[]);
+        metrics::global().gauge(
+            "faces.model_loaded",
+            if finder.loaded() { 1.0 } else { 0.0 },
+            &[("model", finder.model.name)],
+        );
         if last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
             last_sweep = Some(Instant::now());
-            sweep(&ctx).await;
+            sweep(&ctx, finder.model).await;
         }
         match jobs::runnable_waiting(&ctx.db, &foreground).await {
             Ok(true) => {
@@ -145,6 +231,23 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
+        }
+        // The weights of an opt-in model are downloaded when there is something to scan, before a job is claimed: a download that fails (no
+        // network, a bad file) is logged here and tried again later with a growing pause, and costs no job an attempt. Only this loop waits.
+        if !finder.loaded() && matches!(jobs::runnable_waiting(&ctx.db, &[jobs::KIND_FACES]).await, Ok(true)) {
+            if let Err(e) = finder.ready().await {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    model = finder.model.name,
+                    retry_in_s = download_pause.as_secs(),
+                    "face model is not available; faces are not scanned until it is"
+                );
+                metrics::global().count("faces.model_unavailable", 1, &[("model", finder.model.name)]);
+                tokio::time::sleep(download_pause).await;
+                download_pause = (download_pause * 2).min(DOWNLOAD_PAUSE_MAX);
+                continue;
+            }
+            download_pause = DOWNLOAD_PAUSE;
         }
         let permit = busy.clone().acquire_owned().await;
         let job = match jobs::claim(&ctx.db, jobs::KIND_FACES).await {
@@ -175,7 +278,7 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
         let result = process(&ctx, &finder, &job).instrument(span.clone()).await;
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if let Ok(Outcome::Done) = result {
-            metrics::global().histogram("faces.duration", elapsed, &[("model", store::MODEL)]);
+            metrics::global().histogram("faces.duration", elapsed, &[("model", finder.model.name)]);
         }
         finish::record(&ctx, &job, "image", result, elapsed)
             .instrument(span)
@@ -186,24 +289,20 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
 
 /// Queue what has not been scanned by the current model (a library that existed before, a model switch, lost jobs); once
 /// nothing is missing, drop the rows of the models it replaced.
-async fn sweep(ctx: &Ctx) {
-    match store::enqueue_missing(&ctx.db, store::MODEL, store::VERSION).await {
+async fn sweep(ctx: &Ctx, m: &Model) {
+    match store::enqueue_missing(&ctx.db, m.name, store::VERSION).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(
             queued = n,
-            model = store::MODEL,
+            model = m.name,
             "queued photos whose faces have not been scanned"
         ),
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "faces sweep failed"),
     }
-    match store::missing_count(&ctx.db, store::MODEL, store::VERSION).await {
-        Ok(0) => match store::prune_superseded(&ctx.db, store::MODEL, store::VERSION).await {
+    match store::missing_count(&ctx.db, m.name, store::VERSION).await {
+        Ok(0) => match store::prune_superseded(&ctx.db, m.name, store::VERSION).await {
             Ok(0) => {}
-            Ok(n) => tracing::info!(
-                removed = n,
-                model = store::MODEL,
-                "removed faces found by replaced models"
-            ),
+            Ok(n) => tracing::info!(removed = n, model = m.name, "removed faces found by replaced models"),
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "pruning replaced faces failed"),
         },
         Ok(_) => {}
@@ -246,13 +345,13 @@ async fn process(ctx: &Arc<Ctx>, finder: &Arc<Finder>, job: &jobs::Job) -> Resul
         .get_bytes_limited(&keys::preview(r.owner_id, job.asset_id), MAX_PREVIEW_BYTES)
         .await
         .context("download preview")?;
-    let _held = ctx.budget.reserve(TRANSIENT_BYTES).await?;
+    let _held = ctx.budget.reserve(transient_bytes(finder.model)).await?;
     let engine = finder.engine().await?;
     let found = tokio::task::spawn_blocking(move || scan(&engine, &bytes))
         .await
         .context("faces task panicked")??;
-    metrics::global().histogram("faces.per_photo", found.len() as f64, &[("model", store::MODEL)]);
-    let stored = store::store(&ctx.db, job.asset_id, store::MODEL, store::VERSION, &found)
+    metrics::global().histogram("faces.per_photo", found.len() as f64, &[("model", finder.model.name)]);
+    let stored = store::store(&ctx.db, job.asset_id, finder.model.name, store::VERSION, &found)
         .await
         .context("store faces")?;
     if !stored {
@@ -410,7 +509,7 @@ mod tests {
         async fn new() -> Option<Self> {
             let admin_url = std::env::var("DATABASE_URL").ok().filter(|v| !v.is_empty())?;
             std::env::var("S3_ENDPOINT").ok().filter(|v| !v.is_empty())?;
-            if !model_installed() {
+            if !model_installed(&store::SFACE) {
                 assert!(
                     std::env::var_os("CYANOTYPE_REQUIRE_MODEL").is_none(),
                     "CYANOTYPE_REQUIRE_MODEL is set but {} has no face models",
@@ -499,7 +598,7 @@ mod tests {
     async fn a_photo_without_faces_is_scanned_and_recorded_and_scanning_again_changes_nothing() {
         let Some(env) = Env::new().await else { return };
         let owner = owner(&env.pool).await;
-        let finder = Arc::new(Finder::new(1));
+        let finder = Arc::new(Finder::new(1, &store::SFACE));
         let (id, job) = env.asset(owner, Some(preview_of("beach"))).await;
         assert!(!finder.loaded());
         assert!(matches!(process(&env.ctx, &finder, &job).await.unwrap(), Outcome::Done));
@@ -521,7 +620,7 @@ mod tests {
     async fn a_portrait_gets_one_face_with_a_fingerprint_and_running_again_replaces_it() {
         let Some(env) = Env::new().await else { return };
         let owner = owner(&env.pool).await;
-        let finder = Arc::new(Finder::new(1));
+        let finder = Arc::new(Finder::new(1, &store::SFACE));
         let img = image::open(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/cyanotype-faces/tests/fixtures/person_b2.jpg"),
         )
@@ -544,7 +643,7 @@ mod tests {
             let (o, model, x, y, w, h, score, dims) = rows[0].clone();
             assert_eq!(
                 (o, model.as_str(), dims),
-                (owner, store::MODEL, Some(store::DIM as i32))
+                (owner, store::SFACE.name, Some(store::SFACE.dim as i32))
             );
             assert!(
                 x > 0.0 && y >= 0.0 && x + w <= 1.0 && y + h <= 1.0 && w > 0.1 && h > 0.05,
@@ -598,11 +697,139 @@ mod tests {
         env.teardown().await;
     }
 
+    /// An opt-in recognizer and a switch to it, end to end with the real networks, when the weights are at hand: `FACES_TEST_WEIGHTS_DIR`
+    /// holds `arcface_mbf_w600k.onnx` (the bake-off's file name; nothing fetches it, so CI skips this). The file is placed under the name
+    /// the worker keeps it as, which also runs the "a verified file is reused" path (the sha256 is the pinned one, or this fails).
+    #[tokio::test]
+    async fn switching_to_an_opt_in_recognizer_rescans_and_keeps_the_owners_decisions() {
+        let Some(weights) = std::env::var_os("FACES_TEST_WEIGHTS_DIR")
+            .map(|d| PathBuf::from(d).join("arcface_mbf_w600k.onnx"))
+            .filter(|p| p.exists())
+        else {
+            return;
+        };
+        let Some(env) = Env::new().await else { return };
+        let owner = owner(&env.pool).await;
+        let dir = std::env::temp_dir().join(format!("cyanotype-face-weights-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&weights, dir.join(store::ARCFACE_MBF.recognizer_file)).unwrap();
+        let mut mbf = Finder::new(1, &store::ARCFACE_MBF);
+        mbf.download_dir = Some(dir.clone());
+        let (mbf, sface) = (Arc::new(mbf), Arc::new(Finder::new(1, &store::SFACE)));
+        let img = image::open(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/cyanotype-faces/tests/fixtures/person_b2.jpg"),
+        )
+        .unwrap();
+        let (id, job) = env
+            .asset(owner, Some(crate::imaging::encode_webp(&img, 80.0).unwrap()))
+            .await;
+        // SFace first; the owner names the face and says it is not somebody else's.
+        assert!(matches!(process(&env.ctx, &sface, &job).await.unwrap(), Outcome::Done));
+        let (person, other): (Uuid, Uuid) = (
+            sqlx::query_scalar("INSERT INTO people (owner_id, name) VALUES ($1, 'Person A') RETURNING id")
+                .bind(owner)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar("INSERT INTO people (owner_id) VALUES ($1) RETURNING id")
+                .bind(owner)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap(),
+        );
+        let face: Uuid = sqlx::query_scalar("SELECT id FROM faces WHERE asset_id = $1")
+            .bind(id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE faces SET person_id = $2, assigned_by = 'user' WHERE id = $1")
+            .bind(face)
+            .bind(person)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO face_rejections (face_id, person_id) VALUES ($1, $2)")
+            .bind(face)
+            .bind(other)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE people SET cover_face_id = $2 WHERE id = $1")
+            .bind(person)
+            .bind(face)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        // The switch: the sweep sees a photo the new model has not scanned, the job runs with MobileFaceNet (loaded from the verified file).
+        mbf.ready().await.unwrap();
+        assert_eq!(
+            store::missing_count(&env.pool, store::ARCFACE_MBF.name, store::VERSION)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(matches!(process(&env.ctx, &mbf, &job).await.unwrap(), Outcome::Done));
+        let rows: Vec<(String, Option<i32>, Option<Uuid>, String)> = sqlx::query_as(
+            "SELECT model, vector_dims(embedding), person_id, assigned_by FROM faces WHERE asset_id = $1 ORDER BY model",
+        )
+        .bind(id)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    store::ARCFACE_MBF.name.to_string(),
+                    Some(512),
+                    Some(person),
+                    "user".to_string()
+                ),
+                (store::SFACE.name.to_string(), Some(128), None, "auto".to_string()),
+            ],
+            "the decision moved to the new model's face; the old row is left for the sweep to prune"
+        );
+        let new_face: Uuid = sqlx::query_scalar("SELECT id FROM faces WHERE model = $1")
+            .bind(store::ARCFACE_MBF.name)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        let rejected: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT face_id, person_id FROM face_rejections")
+            .fetch_all(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(rejected, vec![(new_face, other)]);
+        let cover: Option<Uuid> = sqlx::query_scalar("SELECT cover_face_id FROM people WHERE id = $1")
+            .bind(person)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(cover, Some(new_face));
+        assert_eq!(
+            scans(&env.pool).await,
+            vec![(store::VERSION, 1)],
+            "only the new model's scan record is left"
+        );
+        jobs::complete(&env.pool, job.id).await.unwrap();
+        sweep(&env.ctx, &store::ARCFACE_MBF).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM faces WHERE model = $1")
+                .bind(store::SFACE.name)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap(),
+            0,
+            "the replaced model's rows are pruned"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        env.teardown().await;
+    }
+
     #[tokio::test]
     async fn photos_that_are_not_scanned_are_skipped_and_failures_are_sorted() {
         let Some(env) = Env::new().await else { return };
         let owner = owner(&env.pool).await;
-        let finder = Arc::new(Finder::new(1));
+        let finder = Arc::new(Finder::new(1, &store::SFACE));
         let (purging, j_purging) = env.asset(owner, Some(preview_of("car"))).await;
         let (hidden, j_hidden) = env.asset(owner, Some(preview_of("cat"))).await;
         let (gone, j_gone) = env.asset(owner, Some(preview_of("dog"))).await;
@@ -661,7 +888,7 @@ mod tests {
         for id in [a, b] {
             store::store(&env.pool, id, "an-older-model", 1, &[]).await.unwrap();
         }
-        sweep(&env.ctx).await;
+        sweep(&env.ctx, &store::SFACE).await;
         let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = 'faces' AND state = 'queued'")
             .fetch_one(&env.pool)
             .await
@@ -679,12 +906,12 @@ mod tests {
             "the older model's records stay while the new one has not covered the library"
         );
         // Scan both; the next sweep finds nothing missing and drops the older model's records.
-        let finder = Arc::new(Finder::new(1));
+        let finder = Arc::new(Finder::new(1, &store::SFACE));
         while let Some(job) = jobs::claim(&env.pool, jobs::KIND_FACES).await.unwrap() {
             assert!(matches!(process(&env.ctx, &finder, &job).await.unwrap(), Outcome::Done));
             jobs::complete(&env.pool, job.id).await.unwrap();
         }
-        sweep(&env.ctx).await;
+        sweep(&env.ctx, &store::SFACE).await;
         assert_eq!(scans(&env.pool).await.len(), 2);
         assert_eq!(old().await, 0);
         env.teardown().await;

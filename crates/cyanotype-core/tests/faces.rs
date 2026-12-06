@@ -2,11 +2,14 @@
 //! pgvector: set `DATABASE_URL` (see `tests/jobs.rs`); without it the tests return early.
 use cyanotype_core::{
     db,
-    faces::{self, DIM, MODEL, NewFace, VERSION},
+    faces::{self, NewFace, VERSION},
     jobs,
 };
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use uuid::Uuid;
+
+const DIM: usize = faces::SFACE.dim;
+const MODEL: &str = faces::SFACE.name;
 
 struct TestDb {
     pool: PgPool,

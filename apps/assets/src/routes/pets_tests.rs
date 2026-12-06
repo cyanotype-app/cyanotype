@@ -500,7 +500,7 @@ async fn the_pets_filter_and_the_people_filter_work_together() {
             cyanotype_core::faces::store(
                 &t.pool,
                 p,
-                cyanotype_core::faces::MODEL,
+                cyanotype_core::faces::SFACE.name,
                 cyanotype_core::faces::VERSION,
                 &[nf]
             )
@@ -867,6 +867,7 @@ async fn a_share_link_carries_nothing_of_the_pets_in_the_photos_it_shows() {
                 text: std::sync::Arc::new(crate::testutil::FakeText::default()),
                 search: crate::testutil::default_search(),
                 faces_enabled: false,
+                faces_model: &cyanotype_core::faces::SFACE,
                 pets_enabled: true,
             });
     let detection: Uuid = sqlx::query_scalar("SELECT id FROM pet_detections WHERE asset_id = $1 LIMIT 1")

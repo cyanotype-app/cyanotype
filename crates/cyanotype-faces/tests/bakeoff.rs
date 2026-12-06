@@ -6,9 +6,17 @@
 //!   FACES_MODEL_DIR=models/faces FACES_EVAL_DIR=models/face-eval \
 //!     cargo test --release -p cyanotype-faces --test bakeoff -- --ignored --nocapture
 //!
+//! The opt-in InsightFace recognizers (docs/faces.md, "Better recognizers, opt in") are measured too when their files are in
+//! `FACES_MODEL_DIR`: `arcface_mbf_w600k.onnx` (buffalo_s) and `arcface_r50_w600k.onnx` (buffalo_l), the same bytes the worker downloads
+//! (`apps/worker/src/face_download.rs` pins their sha256). Nothing fetches them, in CI or here: put them there yourself, from the
+//! InsightFace v0.7 release zips or the Hugging Face mirror the worker uses. They are for the licence's "non-commercial research" use
+//! only. Without them the test is what it always was.
+//!
 //! Three measurements, each printed as a table:
 //!  1. Verification: the largest face of every photo is fingerprinted; every pair of photos of one person is a genuine pair and
 //!     every pair of different people an impostor pair. The true-accept rate (TAR) is read at a fixed false-match rate (FMR).
+//!     (1b, printed with it: the same, with every photo scaled down until its face is 32 px, then 24 px on its shorter side and the face found
+//!     again on the small picture, which is how much a small face costs each recognizer.)
 //!  2. Small faces: portraits are cut down to a face of a chosen size, pasted onto 1440 x 1080 canvases (the size of a stored
 //!     preview) with a synthetic textured background, and the detector is asked to find them at several input sizes. Recall is
 //!     measured against the box the same detector found on the full-size photo, so what it says is "how much does shrinking the
@@ -24,7 +32,7 @@ use std::{
     time::Instant,
 };
 
-use cyanotype_faces::{Detection, Detector, DetectorConfig, Recognizer, align, cosine, iou};
+use cyanotype_faces::{Detection, Detector, DetectorConfig, Recognizer, RecognizerSpec, align, cosine, iou};
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
@@ -277,6 +285,13 @@ fn bakeoff() {
             variants.push((file.to_string(), Recognizer::load(&models.join(file), 2).unwrap()));
         }
     }
+    // The opt-in recognizers, only when someone has put them there.
+    for file in ["arcface_mbf_w600k.onnx", "arcface_r50_w600k.onnx"] {
+        if models.join(file).exists() {
+            let rec = Recognizer::load_with(&models.join(file), 2, RecognizerSpec::ARCFACE).unwrap();
+            variants.push((file.to_string(), rec));
+        }
+    }
     println!(
         "resident memory: {} MB before loading, {} MB with the models loaded",
         rss0 / 1024,
@@ -329,14 +344,16 @@ fn bakeoff() {
             thr3,
             auc(&pr.genuine, &pr.impostor)
         );
-        // At OpenCV's published SFace cosine threshold:
+        // At OpenCV's published SFace cosine threshold (SFace's scale only):
         let hit = |v: &[f32], thr: f32| v.iter().filter(|x| **x >= thr).count() as f64 / v.len() as f64;
-        println!(
-            "{:<22} at the published threshold 0.363: TAR {:.1}%, FMR {:.3}%",
-            "",
-            hit(&pr.genuine, 0.363) * 100.0,
-            hit(&pr.impostor, 0.363) * 100.0
-        );
+        if name.starts_with("sface") {
+            println!(
+                "{:<22} at the published threshold 0.363: TAR {:.1}%, FMR {:.3}%",
+                "",
+                hit(&pr.genuine, 0.363) * 100.0,
+                hit(&pr.impostor, 0.363) * 100.0
+            );
+        }
         if operating.is_none() {
             // The worst genuine pairs and the best impostor pairs, by file: a mislabelled photo shows up here.
             let files: Vec<&str> = kept.iter().map(|(i, _)| photos[*i].file.as_str()).collect();
@@ -377,6 +394,55 @@ fn bakeoff() {
                 t3s * 100.0
             );
         }
+    }
+    // 1b. The same photos, each scaled down until its face is `px` on the shorter side, the face found again on the small picture and
+    // aligned (a face that is small in the photo, not a crop pasted on a canvas as in 2). TAR at FMR 1e-3 with the threshold of that
+    // condition's own impostor pairs, so the columns compare how well each recognizer still separates people, not a fixed cosine.
+    println!("\n== 1b. verification with the face scaled down to a shorter side of N px (as found = the table above)");
+    let sizes_px = [32.0f32, 24.0];
+    let mut shrunk: Vec<(f32, Vec<usize>, Vec<Vec<u8>>)> = Vec::new();
+    for &px in &sizes_px {
+        let (mut idx, mut crops_px) = (Vec::new(), Vec::new());
+        for (k, (i, d)) in kept.iter().enumerate() {
+            let p = &photos[*i];
+            let s = (px / d.min_side()).min(1.0);
+            let (nw, nh) = (
+                ((p.w as f32 * s).round() as u32).max(8),
+                ((p.h as f32 * s).round() as u32).max(8),
+            );
+            let small = resize(&p.rgb, p.w, p.h, nw, nh);
+            if let Some(d2) = main_face(&detector.detect(&small, nw, nh).unwrap())
+                && let Some(c) = align::align(&small, nw, nh, &d2.landmarks)
+            {
+                idx.push(k);
+                crops_px.push(c);
+            }
+        }
+        shrunk.push((px, idx, crops_px));
+    }
+    println!(
+        "{:<26} {:>12} {:>12} {:>12}   (photos with the face found again: {})",
+        "recognizer",
+        "as found",
+        "32 px",
+        "24 px",
+        shrunk
+            .iter()
+            .map(|(px, idx, _)| format!("{px} px: {}", idx.len()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (name, rec) in &variants {
+        let emb: Vec<Vec<f32>> = crops.iter().map(|c| rec.embed(c).unwrap()).collect();
+        let pr = pairs(&who, &emb);
+        let mut cells = vec![format!("{:.1}%", tar_at_fmr(&pr.genuine, &pr.impostor, 1e-3).0 * 100.0)];
+        for (_, idx, cr) in &shrunk {
+            let emb: Vec<Vec<f32>> = cr.iter().map(|c| rec.embed(c).unwrap()).collect();
+            let w: Vec<&str> = idx.iter().map(|k| who[*k]).collect();
+            let pr = pairs(&w, &emb);
+            cells.push(format!("{:.1}%", tar_at_fmr(&pr.genuine, &pr.impostor, 1e-3).0 * 100.0));
+        }
+        println!("{name:<26} {:>12} {:>12} {:>12}", cells[0], cells[1], cells[2]);
     }
     let thr = operating.unwrap_or(0.363);
 

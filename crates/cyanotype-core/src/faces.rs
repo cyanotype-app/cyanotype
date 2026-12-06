@@ -4,22 +4,138 @@
 //! Everything here is owner-scoped data, read only by the owner's own People pages (`crate::people` groups the faces into people).
 //! The feature is off unless `FACES_ENABLED` says otherwise ([`enabled`]): the worker neither queues nor runs the job, and the
 //! assets service answers as if People did not exist.
-use anyhow::Result;
+use anyhow::{Result, bail};
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
-use crate::{embeddings::pg_literal, jobs, people, people_math};
+use crate::{
+    embeddings::pg_literal,
+    jobs, people,
+    people_math::{self, Thresholds},
+};
 
-/// The models that find faces: YuNet (2026-05 export) and SFace (2021-12), `models/faces.lock`. A new model gets a new id (and its own
-/// index, in its own migration), a change of how faces are made (a different threshold, a fixed bug) a new version: either scans
-/// the library again, at low priority, and the old rows answer until their photo's new ones replace them. The `faces` job's
-/// version is [`VERSION`], so a model's next version must be higher than every version before it.
-pub const MODEL: &str = "yunet2026may-sface2021dec";
+/// How a recognizer wants its aligned 112 x 112 RGB crop (docs/faces.md, "Models").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// Channel-first floats 0..255, nothing subtracted (SFace).
+    Raw255,
+    /// Channel-first `(x - 127.5) / 127.5` (the ArcFace family).
+    Signed,
+}
+
+/// What a recognizer is, for the database and the grouping: YuNet (always the one in the image) plus one of these. A model gets its own
+/// id (rows of different models are never compared), its own HNSW index (a migration: the index is partial on `model`) and its own
+/// thresholds, because a cosine of 0.5 means something different to each network. A change of how faces are made (a different
+/// threshold, a fixed bug) is a higher [`VERSION`]: either scans the library again, at low priority, and the old rows answer until their
+/// photo's new ones replace them. The `faces` job's version is [`VERSION`], so a model's next version must be higher than every version before it.
+#[derive(Debug, PartialEq)]
+pub struct Model {
+    /// The value of `FACES_RECOGNIZER`.
+    pub setting: &'static str,
+    /// `faces.model` and `face_scans.model`.
+    pub name: &'static str,
+    /// Length of a face's fingerprint (fixed by the network, and by its `halfvec(N)` index).
+    pub dim: usize,
+    /// This model's HNSW index (migrations 0029 and 0039).
+    pub index_name: &'static str,
+    /// File name of the weights: in the models directory for SFace, in `FACES_DOWNLOAD_DIR` for the opt-in ones.
+    pub recognizer_file: &'static str,
+    pub input: Input,
+    pub thresholds: Thresholds,
+    /// InsightFace weights: non-commercial licence accepted with `FACES_ACCEPT_INSIGHTFACE_LICENSE`, downloaded at run time.
+    pub insightface: bool,
+}
+
+/// YuNet (2026-05 export) and SFace (2021-12), `models/faces.lock`: the default, baked into the worker image.
+pub const SFACE: Model = Model {
+    setting: "sface",
+    name: "yunet2026may-sface2021dec",
+    dim: 128,
+    index_name: "faces_yunet2026may_sface2021dec_hnsw",
+    recognizer_file: "sface.onnx",
+    input: Input::Raw255,
+    thresholds: Thresholds::SFACE,
+    insightface: false,
+};
+/// YuNet and InsightFace's `w600k_mbf` (buffalo_s), opt-in.
+pub const ARCFACE_MBF: Model = Model {
+    setting: "arcface-mbf",
+    name: "yunet2026may-arcface-mbf-w600k",
+    dim: 512,
+    index_name: "faces_yunet2026may_arcface_mbf_w600k_hnsw",
+    recognizer_file: "arcface-mbf.onnx",
+    input: Input::Signed,
+    thresholds: Thresholds::ARCFACE_MBF,
+    insightface: true,
+};
+/// YuNet and InsightFace's `w600k_r50` (buffalo_l), opt-in.
+pub const ARCFACE_R50: Model = Model {
+    setting: "arcface-r50",
+    name: "yunet2026may-arcface-r50-w600k",
+    dim: 512,
+    index_name: "faces_yunet2026may_arcface_r50_w600k_hnsw",
+    recognizer_file: "arcface-r50.onnx",
+    input: Input::Signed,
+    thresholds: Thresholds::ARCFACE_R50,
+    insightface: true,
+};
+pub const MODELS: [&Model; 3] = [&SFACE, &ARCFACE_MBF, &ARCFACE_R50];
+
 pub const VERSION: i32 = 1;
-/// Length of a face's fingerprint (fixed by the model, and by its `halfvec(128)` index).
-pub const DIM: usize = 128;
-/// Name of this model's HNSW index (migration 0029).
-pub const INDEX_NAME: &str = "faces_yunet2026may_sface2021dec_hnsw";
+
+/// The settings that pick the recognizer and accept the InsightFace licence.
+pub const RECOGNIZER_VAR: &str = "FACES_RECOGNIZER";
+pub const LICENSE_VAR: &str = "FACES_ACCEPT_INSIGHTFACE_LICENSE";
+
+impl Model {
+    /// The model a setting names (`sface`, `arcface-mbf`, `arcface-r50`; any case).
+    pub fn by_setting(v: &str) -> Option<&'static Model> {
+        let v = v.trim().to_ascii_lowercase();
+        MODELS.into_iter().find(|m| m.setting == v)
+    }
+
+    /// The model of a stored `faces.model` id, if it is one of ours.
+    pub fn by_name(name: &str) -> Option<&'static Model> {
+        MODELS.into_iter().find(|m| m.name == name)
+    }
+
+    /// Resolve the two settings. Unset or empty `recognizer` is SFace. An unknown value is an error, and so is an InsightFace model
+    /// without the licence accepted: the weights are for non-commercial research only, so choosing them is a decision made out loud.
+    pub fn resolve(recognizer: Option<&str>, accepted: Option<&str>) -> Result<&'static Model> {
+        let Some(v) = recognizer.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(&SFACE);
+        };
+        let Some(m) = Self::by_setting(v) else {
+            let all: Vec<&str> = MODELS.iter().map(|m| m.setting).collect();
+            bail!(
+                "{RECOGNIZER_VAR}={v:?} is not a face recognizer; use one of: {}",
+                all.join(", ")
+            );
+        };
+        if m.insightface && !parse_enabled(accepted) {
+            bail!(
+                "{RECOGNIZER_VAR}={} uses InsightFace weights, which are licensed for non-commercial research purposes only \
+                 (https://github.com/deepinsight/insightface#license). Set {LICENSE_VAR}=1 to confirm that is how you will use them, \
+                 or unset {RECOGNIZER_VAR} to use the default (sface, Apache 2.0)",
+                m.setting
+            );
+        }
+        Ok(m)
+    }
+
+    /// [`Self::resolve`] from the environment. Each service calls it once at start, also with the feature off: a typo is an error now, not a surprise later.
+    pub fn from_env() -> Result<&'static Model> {
+        Self::resolve(
+            std::env::var(RECOGNIZER_VAR).ok().as_deref(),
+            std::env::var(LICENSE_VAR).ok().as_deref(),
+        )
+    }
+
+    /// `halfvec(N)`: the cast of this model's index expression, which every query on it must repeat.
+    pub fn halfvec(&self) -> String {
+        format!("halfvec({})", self.dim)
+    }
+}
 
 /// Is the feature on? `FACES_ENABLED` is `1`, `true`, `yes` or `on` (any case). Unset, empty or anything else: off.
 pub fn enabled() -> bool {
@@ -41,7 +157,7 @@ pub struct NewFace {
     /// Right eye, left eye, nose, right mouth corner, left mouth corner: x0, y0, ..., x4, y4.
     pub landmarks: [f32; 10],
     pub score: f32,
-    /// [`DIM`] values, unit length; `None` for a face too small to fingerprint.
+    /// The model's `dim` values, unit length; `None` for a face too small to fingerprint.
     pub embedding: Option<Vec<f32>>,
 }
 
@@ -52,7 +168,8 @@ pub struct NewFace {
 /// What the owner decided about the photo's earlier faces is carried over to the new ones ([`people_math::match_faces`]): the person
 /// a face was put in and who put it there, the people it was rejected from, being a person's chosen cover, and being marked "not a face". The earlier faces
 /// are those of every model, so a new scan after a rotate or crop, a new version of the model and a new model all keep their people.
-/// Faces of another model stay (the sweep removes them once the library is covered) but give up what moved to the new ones.
+/// Faces of another model stay (the sweep removes them once the library is covered) but give up what moved to the new ones, and their scan
+/// record of this photo goes (nothing reads their rows any more, and a switch back before the library is covered scans the photo again).
 pub async fn store(db: &PgPool, asset_id: Uuid, model: &str, version: i32, faces: &[NewFace]) -> Result<bool> {
     let mut tx = db.begin().await?;
     // The scan row first: its lock serialises two workers that scan the same photo.
@@ -99,7 +216,17 @@ pub async fn store(db: &PgPool, asset_id: Uuid, model: &str, version: i32, faces
         .await?;
         ids.push(id);
     }
-    earlier.carry(&mut tx, model, faces, &ids).await?;
+    // An id that is not one of ours (a test's "older model") is read on SFace's scale: it is only the same-face cosine, among one model's own faces.
+    let same_face = Model::by_name(model).map_or(people_math::SAME_FACE, |m| m.thresholds.same_face);
+    earlier.carry(&mut tx, model, faces, &ids, same_face).await?;
+    // The photo belongs to this model now. The scan records of the others go, so that for them it is unscanned again: if the owner
+    // switches back before the library is covered, the sweep scans this photo again (and the decisions come back by box) instead of
+    // finding a record, queueing nothing and pruning the rows that hold the decisions. Without a record their rows are not read by anything.
+    sqlx::query("DELETE FROM face_scans WHERE asset_id = $1 AND model <> $2")
+        .bind(asset_id)
+        .bind(model)
+        .execute(&mut *tx)
+        .await?;
     // Grouping into people follows once the owner's faces have stopped arriving.
     if faces.iter().any(|f| f.embedding.is_some()) || earlier.carries() {
         people::request_for_asset(&mut tx, asset_id).await?;
@@ -164,18 +291,36 @@ impl Earlier {
     }
 
     /// Hand the decisions on to the new faces `ids` (stored from `new`, in order).
-    async fn carry(&self, db: &mut sqlx::PgConnection, model: &str, new: &[NewFace], ids: &[Uuid]) -> Result<()> {
+    async fn carry(
+        &self,
+        db: &mut sqlx::PgConnection,
+        model: &str,
+        new: &[NewFace],
+        ids: &[Uuid],
+        same_face: f32,
+    ) -> Result<()> {
         if !self.carries() || new.is_empty() {
             // Nothing to hand on, or nothing to hand it to: the person stays, the face is gone.
             return Ok(());
         }
-        let vectors: Vec<Option<Vec<f32>>> = self
+        // Only faces somebody decided about are candidates. Otherwise an undecided row of the model being scanned (the one this scan
+        // replaces) matches its own new face first, by fingerprint, and the decided row of another model (a switch half way, or back)
+        // never gets its turn.
+        let decided: Vec<&EarlierFace> = self
             .rows
+            .iter()
+            .filter(|r| {
+                r.person_id.is_some()
+                    || r.not_face
+                    || self.rejections.iter().any(|(f, _)| *f == r.id)
+                    || self.covers.iter().any(|(_, f)| *f == r.id)
+            })
+            .collect();
+        let vectors: Vec<Option<Vec<f32>>> = decided
             .iter()
             .map(|r| r.embedding.as_deref().and_then(people_math::parse_literal))
             .collect();
-        let old: Vec<people_math::Seen> = self
-            .rows
+        let old: Vec<people_math::Seen> = decided
             .iter()
             .zip(&vectors)
             .map(|(r, v)| people_math::Seen {
@@ -190,9 +335,12 @@ impl Earlier {
                 embedding: f.embedding.as_deref().map(|v| (model, v)),
             })
             .collect();
-        for (i, from) in people_math::match_faces(&old, &fresh).into_iter().enumerate() {
+        for (i, from) in people_math::match_faces(&old, &fresh, same_face)
+            .into_iter()
+            .enumerate()
+        {
             let Some(j) = from else { continue };
-            let (was, to) = (&self.rows[j], ids[i]);
+            let (was, to) = (decided[j], ids[i]);
             if let Some(person) = was.person_id {
                 sqlx::query("UPDATE faces SET person_id = $2, assigned_by = $3 WHERE id = $1")
                     .bind(to)
@@ -454,9 +602,49 @@ mod tests {
 
     #[test]
     fn the_model_id_matches_its_index_in_the_migration() {
-        let sql = include_str!("../migrations/0029_faces.sql");
-        assert!(sql.contains(&format!("WHERE model = '{MODEL}'")));
-        assert!(sql.contains(INDEX_NAME));
-        assert!(sql.contains(&format!("halfvec({DIM})")));
+        let sql = [
+            include_str!("../migrations/0029_faces.sql"),
+            include_str!("../migrations/0039_faces_arcface.sql"),
+        ]
+        .join("\n");
+        for m in MODELS {
+            assert!(sql.contains(&format!("WHERE model = '{}'", m.name)), "{}", m.name);
+            assert!(sql.contains(m.index_name), "{}", m.name);
+            assert!(sql.contains(&format!("(embedding::{})", m.halfvec())), "{}", m.name);
+        }
+    }
+
+    #[test]
+    fn the_recognizer_setting_is_read_strictly() {
+        assert_eq!(Model::resolve(None, None).unwrap(), &SFACE);
+        assert_eq!(Model::resolve(Some(" "), None).unwrap(), &SFACE);
+        assert_eq!(Model::resolve(Some("SFace"), None).unwrap(), &SFACE);
+        assert_eq!(Model::resolve(Some("arcface-mbf"), Some("1")).unwrap(), &ARCFACE_MBF);
+        assert_eq!(
+            Model::resolve(Some(" arcface-r50 "), Some("yes")).unwrap(),
+            &ARCFACE_R50
+        );
+        let e = Model::resolve(Some("arcface-r100"), Some("1")).unwrap_err().to_string();
+        assert!(e.contains("FACES_RECOGNIZER") && e.contains("arcface-r50"), "{e}");
+        for accepted in [None, Some(""), Some("0"), Some("no")] {
+            let e = Model::resolve(Some("arcface-r50"), accepted).unwrap_err().to_string();
+            assert!(
+                e.contains("FACES_ACCEPT_INSIGHTFACE_LICENSE") && e.contains("non-commercial research"),
+                "{e}"
+            );
+        }
+        // SFace needs no licence setting.
+        assert!(Model::resolve(Some("sface"), Some("0")).is_ok());
+    }
+
+    #[test]
+    fn model_ids_and_indexes_are_distinct() {
+        for (i, a) in MODELS.iter().enumerate() {
+            for b in &MODELS[i + 1..] {
+                assert!(a.name != b.name && a.index_name != b.index_name && a.setting != b.setting);
+                assert!(a.insightface || a.recognizer_file != b.recognizer_file);
+            }
+            assert_eq!(Model::by_name(a.name), Some(*a));
+        }
     }
 }

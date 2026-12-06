@@ -28,6 +28,7 @@ fn app() -> impl Fn(&PgPool) -> Router {
                 text: std::sync::Arc::new(crate::testutil::FakeText::default()),
                 search: crate::testutil::default_search(),
                 faces_enabled: false,
+                faces_model: &cyanotype_core::faces::SFACE,
                 pets_enabled: false,
             })
     }

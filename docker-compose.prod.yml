@@ -106,6 +106,9 @@ services:
       SEARCH_SWITCH_PERCENT: ${SEARCH_SWITCH_PERCENT:-95}
       # Only decides whether the processing report mentions faces; must be the same as the worker's (docs/faces.md).
       FACES_ENABLED: ${FACES_ENABLED:-0}
+      # The recognizer the People queries read (and the licence acceptance an InsightFace one needs); the same as the worker's.
+      FACES_RECOGNIZER: ${FACES_RECOGNIZER:-sface}
+      FACES_ACCEPT_INSIGHTFACE_LICENSE: ${FACES_ACCEPT_INSIGHTFACE_LICENSE:-0}
       # Whether the Pets view, the pets filter and the pets rule exist; must be the same as the worker's (docs/pets.md).
       PETS_ENABLED: ${PETS_ENABLED:-1}
       TRASH_RETENTION_DAYS: ${TRASH_RETENTION_DAYS:-30}
@@ -142,6 +145,11 @@ services:
       # the same trade-off. Must be the same as the assets service's.
       FACES_ENABLED: ${FACES_ENABLED:-0}
       WORKER_FACES_THREADS: ${WORKER_FACES_THREADS:-1}
+      # sface (the default, in the image) or the opt-in arcface-mbf / arcface-r50: InsightFace weights under a non-commercial research
+      # licence, downloaded by the worker on first use into the faces_models volume. They also need FACES_ACCEPT_INSIGHTFACE_LICENSE=1
+      # (docs/faces.md, "Better recognizers, opt in"). Must be the same as the assets service's.
+      FACES_RECOGNIZER: ${FACES_RECOGNIZER:-sface}
+      FACES_ACCEPT_INSIGHTFACE_LICENSE: ${FACES_ACCEPT_INSIGHTFACE_LICENSE:-0}
       # Finding dogs and cats in photos (docs/pets.md): ON unless set to 0. Threads of its ONNX session (the same trade-off). Must be the
       # same as the assets service's. Its detector only runs for the few photos the search embedding says hold a dog or a cat.
       PETS_ENABLED: ${PETS_ENABLED:-1}

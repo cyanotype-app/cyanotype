@@ -5,6 +5,7 @@ mod dup;
 mod embed;
 mod embedded;
 mod exif;
+mod face_download;
 mod faces;
 mod finish;
 mod formats;
@@ -87,6 +88,8 @@ async fn main() -> Result<()> {
     let concurrency = env_parse("WORKER_HEAVY_CONCURRENCY", DEFAULT_HEAVY_CONCURRENCY).max(1);
     let decode_budget_mb = env_parse("WORKER_MEMORY_BUDGET_MB", DEFAULT_MEMORY_BUDGET_MB);
     let search_model = cyanotype_clip::Model::from_env()?;
+    // An unknown FACES_RECOGNIZER, or an InsightFace one without FACES_ACCEPT_INSIGHTFACE_LICENSE, stops the worker here (also with faces off).
+    let faces_model = cyanotype_core::faces::Model::from_env()?;
     let embed_on = env_parse("WORKER_EMBED", 1u8) != 0;
     let embed_model_present = embed_on && embed::Embedder::model_installed(search_model);
     if embed_on && !embed_model_present {
@@ -152,9 +155,17 @@ async fn main() -> Result<()> {
     // model is read and nothing is held. On, its models (about 70 MB resident while loaded) are outside the decode budget like the
     // others; each job holds `faces::TRANSIENT_BYTES` of it. Without the model files the `faces` jobs stay queued.
     let faces_on = cyanotype_core::faces::enabled();
-    let faces_task = if faces_on && faces::model_installed() {
+    if faces_on {
+        tracing::info!(
+            model = faces_model.name,
+            recognizer = faces_model.setting,
+            "face recognizer"
+        );
+    }
+    let faces_task = if faces_on && faces::model_installed(faces_model) {
         let finder = Arc::new(faces::Finder::new(
             env_parse("WORKER_FACES_THREADS", DEFAULT_EMBED_THREADS).max(1),
+            faces_model,
         ));
         let waker = jobs::JobWaker::spawn(&db_cfg.url);
         Some(tokio::spawn(faces::run_loop(
@@ -174,7 +185,7 @@ async fn main() -> Result<()> {
     };
     // Grouping the faces into people (docs/faces.md, "People"): database only, per owner, after the owner's faces have stopped arriving.
     // It runs whenever the feature is on, also while the face models are missing: what was found before can still be grouped.
-    let people_task = faces_on.then(|| tokio::spawn(people::run_loop(ctx.clone())));
+    let people_task = faces_on.then(|| tokio::spawn(people::run_loop(ctx.clone(), faces_model)));
     // Pets (own loop, last of all; the same permit again). On unless PETS_ENABLED says otherwise (docs/pets.md): off, no job is queued, no
     // model is read and nothing is held. On, its model (about 60 MB resident while loaded) is outside the decode budget like the others;
     // each job holds `pets::TRANSIENT_BYTES` of it. Without the model file the `pets` jobs stay queued.

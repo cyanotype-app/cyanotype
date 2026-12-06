@@ -556,13 +556,13 @@ mod tests {
             cyanotype_core::faces::store(
                 &t.pool,
                 id,
-                cyanotype_core::faces::MODEL,
+                cyanotype_core::faces::SFACE.name,
                 cyanotype_core::faces::VERSION,
                 &[cyanotype_core::faces::NewFace {
                     bbox: [0.1, 0.1, 0.2, 0.2],
                     landmarks: [0.1; 10],
                     score: 0.9,
-                    embedding: Some(vec![0.1; cyanotype_core::faces::DIM]),
+                    embedding: Some(vec![0.1; cyanotype_core::faces::SFACE.dim]),
                 }],
             )
             .await

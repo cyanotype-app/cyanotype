@@ -761,6 +761,7 @@ async fn search_performance_on_50k_photos() {
         text: fixed.clone(),
         search: Arc::new(crate::search::SearchState::uncached(model, 95)),
         faces_enabled: false,
+        faces_model: &cyanotype_core::faces::SFACE,
         pets_enabled: false,
     };
     let mut texts: Vec<String> = Vec::new();
@@ -915,6 +916,7 @@ async fn similar_performance_on_50k_photos() {
         // The seed script writes CLIP vectors.
         search: Arc::new(crate::search::SearchState::uncached(cyanotype_clip::Model::ClipB32, 95)),
         faces_enabled: false,
+        faces_model: &cyanotype_core::faces::SFACE,
         pets_enabled: false,
     };
     let sources: Vec<Uuid> =

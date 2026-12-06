@@ -6,7 +6,8 @@
 #               pinned to one commit (2025-06-20).
 # The two licence texts travel with the weights (both licences require it) and are installed next to them.
 # `cyanotype-faces` expects exactly these files (crates/cyanotype-faces/src/lib.rs). Changing a line here is a model change:
-# bump VERSION (or MODEL) in crates/cyanotype-core/src/faces.rs in the same commit, so photos are scanned again.
+# bump VERSION (or give the model a new id) in crates/cyanotype-core/src/faces.rs in the same commit, so photos are scanned again.
+# The opt-in InsightFace recognizers are NOT here: they are never in the repository or an image (docs/faces.md, "Better recognizers, opt in").
 #
 # sha256                                                            file               url
 ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0  yunet.onnx         https://media.githubusercontent.com/media/opencv/opencv_zoo/26cc381e4d2594bb9f47a26eb8fd96c94a13660d/models/face_detection_yunet/face_detection_yunet_2026may.onnx

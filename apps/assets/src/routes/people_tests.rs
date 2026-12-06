@@ -8,13 +8,16 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use cyanotype_core::faces::{self, DIM, MODEL, NewFace, VERSION};
+use cyanotype_core::faces::{self, NewFace, VERSION};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::{routes_with, share_public::ShareState};
+
+const DIM: usize = faces::SFACE.dim;
+const MODEL: &str = faces::SFACE.name;
 use crate::{
     AppState,
     testutil::{TestDb, app, app_with_people, asset, dummy_storage, send, send_cookie, session, user},
@@ -596,7 +599,7 @@ async fn removing_a_persons_faces_unassigns_them_writes_rejections_and_the_worke
         0
     );
     // The worker's grouping leaves them alone, though they look exactly like the person.
-    cyanotype_core::people::run(&t.pool, uid).await.unwrap();
+    cyanotype_core::people::run(&t.pool, uid, &faces::SFACE).await.unwrap();
     let back = count(&t.pool, &format!("SELECT count(*) FROM faces WHERE person_id = '{p}'")).await;
     assert_eq!(back, 1, "never assigned to a person they were rejected from");
     // They look alike, so they were grouped on their own, into a new person.
@@ -1071,7 +1074,7 @@ async fn a_detection_marked_not_a_face_leaves_its_person_the_counts_the_chips_an
             .0,
         StatusCode::OK
     );
-    cyanotype_core::people::run(&t.pool, uid).await.unwrap();
+    cyanotype_core::people::run(&t.pool, uid, &faces::SFACE).await.unwrap();
     assert_eq!(
         count(
             &t.pool,
@@ -1203,6 +1206,7 @@ async fn a_share_link_carries_nothing_of_the_people_in_the_photos_it_shows() {
                 text: std::sync::Arc::new(crate::testutil::FakeText::default()),
                 search: crate::testutil::default_search(),
                 faces_enabled: true,
+                faces_model: &cyanotype_core::faces::SFACE,
                 pets_enabled: false,
             });
     let a = photo(&t.pool, uid, "a.jpg").await;
@@ -1251,6 +1255,7 @@ fn full_app(pool: &PgPool, faces: bool) -> Router {
             text: std::sync::Arc::new(crate::testutil::FakeText::default()),
             search: crate::testutil::default_search(),
             faces_enabled: faces,
+            faces_model: &cyanotype_core::faces::SFACE,
             pets_enabled: false,
         })
 }

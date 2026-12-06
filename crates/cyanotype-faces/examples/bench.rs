@@ -2,7 +2,10 @@
 //! tower the worker also keeps loaded.
 //!
 //!   FACES_MODEL_DIR=models/faces SEARCH_MODEL_DIR=models \
-//!     cargo run --release -p cyanotype-faces --example bench -- [--threads N] [--long-edge PX] [--detect-edge PX] [--clip] [--rounds N] photo.jpg...
+//!     cargo run --release -p cyanotype-faces --example bench -- [--threads N] [--long-edge PX] [--detect-edge PX] [--clip] [--rounds N] \
+//!       [--arcface FILE] photo.jpg...
+//!
+//! `--arcface FILE` runs an ArcFace recognizer (the opt-in InsightFace ones, docs/faces.md) from FILE instead of SFace from `FACES_MODEL_DIR`.
 //!
 //! Every photo is scaled to `--long-edge` pixels (default 1440, the size of a stored preview) and put through the whole job:
 //! detection, alignment, fingerprints. `--clip` loads the search model's image tower first and runs a few embeddings, so the
@@ -38,6 +41,7 @@ fn main() -> Result<()> {
     let mut long_edge = 1440u32;
     let mut rounds = 3usize;
     let mut clip = false;
+    let mut arcface: Option<std::path::PathBuf> = None;
     let mut detect_edge = EngineConfig::default().detector.long_edge;
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -48,6 +52,7 @@ fn main() -> Result<()> {
             "--rounds" => rounds = args.next().context("--rounds N")?.parse()?,
             "--detect-edge" => detect_edge = args.next().context("--detect-edge PX")?.parse()?,
             "--clip" => clip = true,
+            "--arcface" => arcface = Some(args.next().context("--arcface FILE")?.into()),
             _ => {
                 // A directory stands for the JPEGs in it.
                 if std::path::Path::new(&a).is_dir() {
@@ -101,17 +106,24 @@ fn main() -> Result<()> {
     mem("before the face models");
 
     let t = Instant::now();
-    let engine = Engine::load(
-        &cyanotype_faces::model_dir(),
-        EngineConfig {
-            threads,
-            detector: cyanotype_faces::DetectorConfig {
-                long_edge: detect_edge,
-                ..Default::default()
-            },
-            ..EngineConfig::default()
+    let cfg = EngineConfig {
+        threads,
+        detector: cyanotype_faces::DetectorConfig {
+            long_edge: detect_edge,
+            ..Default::default()
         },
-    )?;
+        ..EngineConfig::default()
+    };
+    let dir = cyanotype_faces::model_dir();
+    let engine = match &arcface {
+        None => Engine::load(&dir, cfg)?,
+        Some(file) => Engine::load_with(
+            &dir.join(cyanotype_faces::DETECTOR_FILE),
+            file,
+            cyanotype_faces::RecognizerSpec::ARCFACE,
+            cfg,
+        )?,
+    };
     println!(
         "face models loaded in {} ms ({threads} thread(s), detector input {detect_edge} px)",
         t.elapsed().as_millis()
