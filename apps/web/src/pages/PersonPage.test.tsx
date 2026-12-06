@@ -377,6 +377,28 @@ describe("'Is this X?'", () => {
     expect(await screen.findByRole("heading", { name: "Is this the same person?" })).toBeInTheDocument();
   });
 
+  it("answers in place: the faces still waiting stay put, new ones join at the end and the photos are not loaded from scratch", async () => {
+    vi.spyOn(api, "getPerson").mockResolvedValue(person("p1", "Person A", 3));
+    const suggestions = vi
+      .spyOn(api, "personSuggestions")
+      .mockResolvedValueOnce({ items: [suggestion(1), suggestion(2), suggestion(3)] })
+      .mockResolvedValue({ items: [suggestion(4), suggestion(1), suggestion(3), suggestion(2)] }); // s1 again: the read raced the answer
+    vi.spyOn(api, "assignFace").mockResolvedValue({ person: null });
+    renderAt();
+    const section = await screen.findByRole("region", { name: "Suggestions" });
+    const cards = () => Array.from(section.querySelectorAll("li, ul > *")).filter((el) => el.querySelector("img"));
+    const srcs = () => Array.from(section.querySelectorAll("img")).map((i) => i.getAttribute("src"));
+    await waitFor(() => expect(srcs()).toHaveLength(3));
+    const second = cards()[1]!;
+    await userEvent.click(within(section).getAllByRole("button", { name: "Yes, this is Person A" })[0]!);
+    await waitFor(() => expect(suggestions).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(srcs()).toHaveLength(3));
+    expect(srcs().map((u) => u?.match(/p\d/)?.[0])).toEqual(["p2", "p3", "p4"]);
+    expect(cards()[0]).toBe(second); // the same element, not a fresh one
+    expect(screen.getByRole("region", { name: "Suggestions" })).toBe(section);
+    await waitFor(() => expect(lib.timeline).toHaveBeenCalledTimes(2)); // looked again, once: not unmounted and read from scratch
+  });
+
   it("keeps the face in the list and says so when saving fails", async () => {
     vi.spyOn(api, "getPerson").mockResolvedValue(person("p1", "Person A", 3));
     vi.spyOn(api, "personSuggestions").mockResolvedValue({ items: [suggestion(1)] });
