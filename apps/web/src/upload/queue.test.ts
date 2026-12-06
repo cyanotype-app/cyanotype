@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, type CheckResponse } from "../api";
-import { UploadQueue, type QueueDeps, type UploadItem } from "./queue";
+import { UploadQueue, orderItems, summarize, type QueueDeps, type UploadItem, type UploadStatus } from "./queue";
 
 const file = (name: string, size: number, type = "") => {
   const f = new File([new Uint8Array(size)], name, { type, lastModified: Date.UTC(2020, 0, 2, 3, 4, 5) });
@@ -190,5 +190,124 @@ describe("UploadQueue", () => {
     expect(q.summary()).toMatchObject({ total: 2, finished: 2, duplicate: 2, active: false, progress: 1 });
     q.clearFinished();
     expect(q.getSnapshot()).toHaveLength(0);
+  });
+
+  it("counts bytes: settled like the bar, sent only what went over the network", async () => {
+    const checkUpload = vi
+      .fn<QueueDeps["api"]["checkUpload"]>()
+      .mockResolvedValueOnce({ status: "exists", asset_id: "x" }) // a duplicate: settled, never sent
+      .mockResolvedValueOnce({ status: "upload", upload_id: "u", part_size: 10, parts: [{ number: 2, url: "/p/2" }], uploaded: [{ number: 1, etag: '"e1"' }] }); // part 1 was stored already
+    const { q } = setup({ checkUpload }, { fileConcurrency: 1 });
+    q.add([file("dup.jpg", 50), file("resumed.jpg", 15)]);
+    await settle(q);
+    expect(q.summary()).toMatchObject({ bytesTotal: 65, bytesSettled: 65, bytesSent: 5, progress: 1 }); // 15 minus the stored 10
+  });
+
+  it("takes a failed part's bytes back, so a retry is not counted twice", async () => {
+    let n = 0;
+    const seen: number[] = [];
+    const putPart = vi.fn(async (_url: string, _blob: Blob, o?: { onProgress?: (n: number) => void }) => {
+      o?.onProgress?.(4);
+      seen.push(q.summary().bytesSent);
+      if (++n === 1) throw new ApiError(502, "bad gateway");
+      return { etag: '"ok"' };
+    });
+    const { q } = setup({ putPart, checkUpload: onePart });
+    q.add([file("a.jpg", 5)]);
+    await settle(q);
+    expect(seen).toEqual([4, 4]); // not 8: the retry started from 0
+    expect(q.summary().bytesSent).toBe(5);
+  });
+
+  it("times the batch by its active stretches: files added mid-batch extend it, a new batch from an empty tray starts over", async () => {
+    let t = 1000;
+    const gate: (() => void)[] = [];
+    const putPart = vi.fn(async () => {
+      await new Promise<void>((r) => gate.push(r));
+      return { etag: '"e"' };
+    });
+    const { q } = setup({ putPart, checkUpload: onePart }, { now: () => t, fileConcurrency: 1 });
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(gate).toHaveLength(1));
+    t += 4000;
+    q.add([file("b.jpg", 5)]);
+    t += 6000;
+    expect(q.summary().elapsedMs).toBe(10_000);
+    while (q.active) {
+      gate.splice(0).forEach((r) => r());
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    t += 60_000; // idle time does not count
+    expect(q.summary().elapsedMs).toBe(10_000);
+    q.clearFinished();
+    q.add([file("c.jpg", 5)]);
+    t += 2000;
+    expect(q.summary().elapsedMs).toBe(2000);
+  });
+
+  it("retryFailed() queues every failed file again", async () => {
+    let calls = 0;
+    const checkUpload = vi.fn(async () => {
+      if (++calls <= 2) throw new ApiError(400, "nope");
+      return { status: "exists" as const, asset_id: "a" };
+    });
+    const { q } = setup({ checkUpload }, { fileConcurrency: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5)]);
+    await settle(q);
+    expect(q.summary()).toMatchObject({ failed: 2, retryable: 2 });
+    q.add([file("c.jpg", 5)]);
+    await settle(q);
+    q.retryFailed();
+    expect(q.getSnapshot().filter((i) => i.status === "failed")).toHaveLength(0);
+    await settle(q);
+    expect(q.getSnapshot().map((i) => i.status)).toEqual(["duplicate", "duplicate", "duplicate"]);
+    expect(checkUpload).toHaveBeenCalledTimes(5);
+  });
+
+  it("retryFailed() leaves quota-blocked files to retryBlocked()", async () => {
+    const checkUpload = vi.fn(async (): Promise<CheckResponse> => {
+      throw new ApiError(429, "full", "quota_exceeded");
+    });
+    const { q } = setup({ checkUpload }, { fileConcurrency: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5)]);
+    await settle(q);
+    expect(q.summary()).toMatchObject({ failed: 1, stopped: 1, retryable: 0 });
+    q.retryFailed();
+    expect(q.getSnapshot().map((i) => i.status)).toEqual(["failed", "stopped"]);
+  });
+});
+
+describe("orderItems", () => {
+  const items = (statuses: UploadStatus[]): UploadItem[] => statuses.map((status, id) => ({ id, file: file(`${id}.jpg`, 1), status, progress: 0 }));
+  const ids = (l: UploadItem[]) => l.map((i) => i.id);
+
+  it("puts files in flight first (sending before reading), then queued, then finished, keeping the order within each", () => {
+    const l = items(["done", "queued", "hashing", "failed", "uploading", "queued", "checking", "uploading", "duplicate"]);
+    expect(ids(orderItems(l, true))).toEqual([4, 7, 2, 6, 1, 5, 0, 3, 8]);
+  });
+
+  it("puts failed files first once the batch is over, then the ones not started", () => {
+    const l = items(["done", "stopped", "failed", "duplicate", "failed"]);
+    expect(ids(orderItems(l, false))).toEqual([2, 4, 1, 0, 3]);
+  });
+
+  it("does not change its input", () => {
+    const l = items(["done", "uploading"]);
+    orderItems(l, true);
+    expect(ids(l)).toEqual([0, 1]);
+  });
+});
+
+describe("summarize bytes", () => {
+  it("settles finished files in full and uploading ones by progress; sent sums the items", () => {
+    const f = (size: number, status: UploadStatus, progress: number, sent?: number): UploadItem => ({
+      id: size,
+      file: file("x.jpg", size),
+      status,
+      progress,
+      ...(sent === undefined ? {} : { sent }),
+    });
+    const s = summarize([f(100, "done", 1, 100), f(200, "uploading", 0.5, 100), f(300, "hashing", 0.9), f(400, "duplicate", 1)]);
+    expect(s).toMatchObject({ bytesTotal: 1000, bytesSettled: 600, bytesSent: 200, progress: 0.6 });
   });
 });

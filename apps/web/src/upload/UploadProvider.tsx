@@ -18,7 +18,7 @@ const UploadContext = createContext<UploadContextValue | null>(null);
 export function UploadProvider({ children, deps }: { children: ReactNode; deps?: QueueDeps }) {
   const [queue] = useState(() => new UploadQueue(deps ?? { api, hash: hashFile }));
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
-  const summary = useMemo(() => summarize(items), [items]);
+  const summary = useMemo(() => ({ ...summarize(items), elapsedMs: queue.elapsedMs() }), [queue, items]);
 
   useEffect(() => {
     if (!summary.active) return;
