@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, type Processing, type SearchItem, type SearchResult } from "../api";
 import { AuthProvider } from "../auth";
 import { UploadProvider } from "../upload/UploadProvider";
+import { barDisabled, pressBar } from "../test/bar";
 import { detail, item, namedPet, person } from "../test/fixtures";
 import { PeopleProvider } from "../usePeople";
 import { PetsProvider } from "../usePets";
@@ -415,10 +416,10 @@ describe("Search page pets", () => {
     renderWithPets("/search?favorite=true");
     await screen.findByText("2 photos");
     await user.click(screen.getByRole("button", { name: "Select" }));
-    const bar = screen.getByRole("toolbar", { name: "Selection" });
-    expect(within(bar).getByRole("button", { name: "Name pet…" })).toBeDisabled();
+    expect(await barDisabled(user, "Name pet…")).toBe(true);
+    await user.keyboard("{Escape}"); // closes the More menu; the selection stays
     await user.click(screen.getByRole("button", { name: /photo-1/ }));
-    await user.click(within(bar).getByRole("button", { name: "Name pet…" }));
+    await pressBar(user, "Name pet…");
     const dialog = await screen.findByRole("dialog", { name: "Name pet" });
     await user.type(within(dialog).getByLabelText("Name"), "Pet C");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));

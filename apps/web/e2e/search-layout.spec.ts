@@ -109,6 +109,9 @@ for (const { width, scheme } of RUNS) {
           if (p === "/assets/people" && method === "GET") return ok({ items: PEOPLE });
           if (p === "/assets/search/facets") return ok(FACETS);
           if (p === "/assets/tags" && method === "GET") return ok({ items: [] });
+          // The editor's map and places (no basemap installed: the picker falls back to coordinates).
+          if (p === "/assets/tiles" && method === "GET") return ok({ world: false, detail: false });
+          if (p === "/assets/places" && method === "GET") return ok([]);
           if (p === "/assets/search" && method === "GET") {
             const q = url.searchParams.get("q") ?? "";
             if (q.includes("burst"))
@@ -192,6 +195,19 @@ for (const { width, scheme } of RUNS) {
       await page.getByRole("button", { name: "Select", exact: true }).click();
       await page.getByRole("button", { name: /Select IMG_00000/ }).click();
       await check("results-select");
+      // The bar offers what the Library's does: the rest of the actions are behind "More", and Edit opens its sheet and editor.
+      await page.getByRole("button", { name: "More actions" }).click();
+      await page.getByRole("menuitem", { name: "Edit" }).waitFor();
+      await check("results-select-more");
+      await page.getByRole("menuitem", { name: "Edit" }).click();
+      await page.getByRole("dialog", { name: "Edit photos" }).waitFor();
+      await check("results-edit-menu");
+      await page.getByRole("button", { name: "Set location" }).click();
+      await page.getByRole("dialog", { name: "Set location" }).waitFor();
+      await page.waitForTimeout(500);
+      await check("results-edit-location");
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog", { name: "Set location" }).waitFor({ state: "detached" });
       await page.getByRole("button", { name: "Done" }).click();
 
       // The Filters sheet: the library's own choices, long names included.
