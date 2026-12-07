@@ -12,12 +12,13 @@ import { Grid } from "../components/Grid";
 import { Lightbox } from "../components/Lightbox";
 import { useProcessing } from "../components/ProcessingStatus";
 import { SearchBar } from "../components/SearchBar";
-import { SelectionBar } from "../components/SelectionBar";
-import { RateTools } from "../components/RateTools";
-import { ZipButton } from "../components/ZipButton";
-import { TagTools } from "../components/TagTools";
+import { SelectionBar, type BarAction } from "../components/SelectionBar";
+import { useBulkTools } from "../components/BulkTools";
+import { selectionActions } from "../components/selectionActions";
+import { useZip } from "../components/ZipButton";
 import { ShareDialog, shareTargetOf, type ShareTarget } from "../components/ShareDialog";
 import { useToast } from "../components/Toast";
+import { archiveMessage } from "../viewText";
 import { filterablePeople, peopleIdsOf, personLabel } from "../peopleText";
 import { filterablePets } from "../petsText";
 import { NamePetSheet, petNamedToast } from "../components/NamePetSheet";
@@ -624,6 +625,7 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
     [setAnonymous, show],
   );
 
+  const selectedPhotos = useMemo(() => everyPhoto.filter((i) => sel.selected.has(i.id)), [everyPhoto, sel.selected]);
   const setFavorite = useCallback(
     async (ids: string[], favorite: boolean) => {
       for (const id of ids) refreshItem(id, { favorite });
@@ -651,10 +653,13 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
     [refreshItem, failure],
   );
 
+  // For "select all" the loaded photos say nothing about the rest: only a favorites filter tells that they all are.
+  const allSelectedFavorite = sel.all ? params.favorite === true : selectedPhotos.length > 0 && selectedPhotos.every((i) => i.favorite === true);
+  // A photo that stops matching a filter in force leaves the list (a favorites filter after "Unfavorite").
+  const dropPhotos = useCallback((ids: Iterable<string>) => setItems((cur) => removePhotos(cur as SearchItem[], new Set(ids))), [setItems]);
   const favoriteSelected = useCallback(async () => {
     const target = sel.target(scope);
-    const ids = everyPhoto.filter((i) => sel.selected.has(i.id));
-    const value = sel.all ? true : !ids.every((i) => i.favorite === true);
+    const value = !allSelectedFavorite;
     sel.setSelecting(false);
     if (isScope(target)) {
       setBusy(true);
@@ -669,9 +674,10 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
       }
     } else {
       await setFavorite(target as string[], value);
+      if (!value && params.favorite === true) dropPhotos(target);
       show({ message: `${target.length} ${value ? "added to" : "removed from"} favorites` });
     }
-  }, [sel, scope, everyPhoto, setFavorite, reset, show, failure]);
+  }, [sel, scope, allSelectedFavorite, params.favorite, setFavorite, dropPhotos, reset, show, failure]);
 
   const undoTrash = useCallback(
     async (target: Target, count: number) => {
@@ -741,11 +747,136 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
     [failure, show, refreshItem],
   );
 
+  // Photos leaving the list under an open viewer: it moves on to the next photo, or closes when none is left.
+  const leaveList = useCallback(
+    (ids: string[]) => {
+      const gone = new Set(ids);
+      const left = visiblePhotos(removePhotos(items as SearchItem[], gone), expanded).length;
+      setItems((cur) => removePhotos(cur as SearchItem[], gone));
+      setOpen((o) => (o === null || left <= 0 ? null : Math.min(o, left - 1)));
+    },
+    [items, expanded, setItems],
+  );
+
+  // Archived photos are in a search (flagged, as the Library's Favorites view has them), so archiving changes them in place
+  // and they stay where they are; only `include_archived=false` takes them out. A whole-view archive starts the list over (the
+  // photos that are not loaded cannot be patched). Archiving can be undone from the toast.
+  const archivedLeaves = params.include_archived === false;
+  const undoArchive = useCallback(
+    async (target: Target, archived: boolean, count: number) => {
+      try {
+        await api.archiveAssets(target, archived);
+        reset();
+        show({ message: `${count.toLocaleString("en-US")} ${archived ? "archived" : "back in the library"}` });
+      } catch (e) {
+        failure(e, "Couldn’t undo.");
+      }
+    },
+    [reset, show, failure],
+  );
+  const archiveIds = useCallback(
+    async (ids: string[], archived: boolean) => {
+      if (archived && archivedLeaves) leaveList(ids);
+      else for (const id of ids) refreshItem(id, { archived });
+      try {
+        await api.archiveAssets(ids, archived);
+      } catch (e) {
+        reset();
+        failure(e, archived ? "Couldn’t archive." : "Couldn’t restore.");
+        return;
+      }
+      show({ message: archiveMessage(ids.length, archived), action: { label: "Undo", onClick: () => void undoArchive(ids, !archived, ids.length) } });
+    },
+    [archivedLeaves, leaveList, refreshItem, reset, show, failure, undoArchive],
+  );
+  // "Restore" when every selected photo is archived; "select all" mixes archived and not, so it archives.
+  const restoring = !sel.all && selectedPhotos.length > 0 && selectedPhotos.every((i) => i.archived === true);
+  const archiveSelected = useCallback(async () => {
+    const archived = !restoring;
+    const target = sel.target(scope);
+    sel.setSelecting(false);
+    if (!isScope(target)) {
+      await archiveIds(target.slice(), archived);
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await api.archiveAssets(target, archived);
+      setOpen(null);
+      reset();
+      const back: Target = r.batch ? { scope: { archive_batch: r.batch }, except: [] } : [];
+      show({
+        message: archiveMessage(r.count, archived),
+        action: r.batch ? { label: "Undo", onClick: () => void undoArchive(back, false, r.count) } : undefined,
+      });
+    } catch (e) {
+      failure(e, archived ? "Couldn’t archive." : "Couldn’t restore.");
+    } finally {
+      setBusy(false);
+    }
+  }, [restoring, sel, scope, archiveIds, reset, show, failure, undoArchive]);
+
+  // A hidden photo is in no search, so hiding takes the photos out of the list at once (rolled back by a reload if the server
+  // refuses). Hiding cannot be undone here: unhiding needs the password, so the Hidden view is where it is undone.
+  const hidePhotos = useCallback(
+    async (target: Target) => {
+      if (isScope(target)) setOpen(null);
+      else leaveList(target.slice());
+      setBusy(true);
+      try {
+        const r = await api.hideAssets(target, true);
+        if (isScope(target)) reset();
+        show({ message: `${r.count.toLocaleString("en-US")} hidden. Find ${r.count === 1 ? "it" : "them"} under More, Hidden.` });
+      } catch (e) {
+        reset();
+        failure(e, "Couldn’t hide.");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [leaveList, reset, show, failure],
+  );
+  const hideSelected = useCallback(() => {
+    const target = sel.target(scope);
+    sel.setSelecting(false);
+    void hidePhotos(target);
+  }, [sel, scope, hidePhotos]);
+
+  // Rate, Tag and Edit of the selection (shared with the Library).
+  const tools = useBulkTools({
+    target: sel.target(scope),
+    count: sel.count,
+    onRated: (rating, message) => {
+      const picked = sel.all ? null : new Set(sel.ids);
+      sel.setSelecting(false);
+      // Loaded photos change at once; a whole-view rating starts the list over.
+      if (picked) for (const id of picked) refreshItem(id, { rating });
+      else reset();
+      show({ message });
+    },
+    onRateError: (e) => failure(e, "Couldn’t rate."),
+    onTagged: (message) => {
+      sel.setSelecting(false);
+      // A tag filter in force changes which photos match: start over from the first page.
+      reset();
+      show({ message });
+    },
+    onEdited: (r) => {
+      sel.setSelecting(false);
+      // A new date, place or caption can move a photo in or out of the search (the "no location" filter most of all), and the
+      // page cannot tell which: start over, as the filter would see it now.
+      reset();
+      show({ message: `${r.updated.toLocaleString("en-US")} ${r.updated === 1 ? "photo" : "photos"} updated` });
+    },
+  });
+  const zip = useZip({ target: sel.target(scope), onStarted: (message) => show({ message }), onError: (e) => failure(e, "Couldn’t download.") });
+
   useEffect(() => {
-    if (open !== null || confirmed || addIds !== null || shareTarget !== null || namingPet !== null) return;
+    if (open !== null || confirmed || addIds !== null || shareTarget !== null || namingPet !== null || tools.active) return;
     function onKey(e: KeyboardEvent) {
       const t = e.target as HTMLElement | null;
       if (t?.closest("input, textarea, select, [contenteditable]")) return;
+      if (e.defaultPrevented || document.querySelector("[role='menu']")) return; // an open menu (the bar's "More") takes Escape first
       if (e.key === "Escape" && sel.selecting) {
         e.preventDefault();
         sel.escape();
@@ -753,7 +884,28 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
     }
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, confirmed, addIds, shareTarget, namingPet, sel]);
+  }, [open, confirmed, addIds, shareTarget, namingPet, tools.active, sel]);
+
+  // An edit made in the viewer (a new place, date or caption) may move the photo out of the search, but the viewer must stay
+  // put while it is open: the photo's thumbnail is read again now, and the list starts over when the viewer closes.
+  const editedInViewerRef = useRef(false);
+  const editedInViewer = useCallback(
+    (it: AssetListItem) => {
+      editedInViewerRef.current = true;
+      void api.getAsset(it.id).then(
+        (d) => refreshItem(it.id, { thumb_url: d.thumb_url, thumbhash: d.thumbhash }),
+        () => undefined,
+      );
+    },
+    [refreshItem],
+  );
+  const closeLightbox = useCallback(() => {
+    setOpen(null);
+    if (editedInViewerRef.current) {
+      editedInViewerRef.current = false;
+      reset();
+    }
+  }, [reset]);
 
   const openAt = useCallback(
     (i: number) => {
@@ -787,6 +939,26 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
     </Button>
   );
   const chips = meta.parsed?.chips ?? [];
+
+  const none = sel.count === 0 || busy;
+  // (The handlers reach `reset`, which writes the weaker-matches ref: only when an action is chosen, never while rendering.)
+  // eslint-disable-next-line react-hooks/refs
+  const actions: BarAction[] = selectionActions({
+    count: sel.count,
+    none,
+    allFavorite: allSelectedFavorite,
+    onFavorite: () => void favoriteSelected(),
+    onAlbum: () => setAddIds({ target: sel.target(scope), count: sel.count }),
+    onShare: () => setShareTarget(shareTargetOf(sel.target(scope), sel.count)),
+    zip,
+    onTag: tools.openTag,
+    onRate: tools.openRate,
+    pet: { on: petsOn, all: sel.all, onSelect: () => setNamingPet([...sel.ids]) },
+    archive: { restore: restoring, onSelect: () => void archiveSelected() },
+    hide: { unhide: false, onSelect: hideSelected },
+    onEdit: tools.openEdit,
+    onTrash: () => (sel.all ? setConfirmed(true) : void trashSelected()),
+  });
 
   if (!started) return <Searching />;
 
@@ -889,82 +1061,13 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
               onSelectAll={sel.selectAll}
               onClear={sel.clear}
               onDone={() => sel.setSelecting(false)}
+              actions={actions}
               note={
                 hidden.bursts > 0
                   ? `A burst (+N) selects all its photos: ${hidden.photos.toLocaleString("en-US")} more in ${hidden.bursts.toLocaleString("en-US")} ${hidden.bursts === 1 ? "burst" : "bursts"}.`
                   : null
               }
-            >
-              <Button variant="quiet" size="sm" disabled={sel.count === 0 || busy} onClick={() => void favoriteSelected()}>
-                Favorite
-              </Button>
-              <ZipButton
-                target={sel.target(scope)}
-                disabled={sel.count === 0}
-                onStarted={(message) => show({ message })}
-                onError={(e) => failure(e, "Couldn’t download.")}
-              />
-              <RateTools
-                target={sel.target(scope)}
-                count={sel.count}
-                disabled={sel.count === 0 || busy}
-                onDone={(rating, _n, message) => {
-                  const picked = sel.all ? null : new Set(sel.ids);
-                  sel.setSelecting(false);
-                  // Loaded photos change at once; a whole-view rating starts the list over.
-                  if (picked) for (const id of picked) refreshItem(id, { rating });
-                  else reset();
-                  show({ message });
-                }}
-                onError={(e) => failure(e, "Couldn’t rate.")}
-              />
-              <TagTools
-                target={sel.target(scope)}
-                count={sel.count}
-                disabled={sel.count === 0 || busy}
-                onDone={(message) => {
-                  sel.setSelecting(false);
-                  // A tag filter in force changes which photos match: start over from the first page.
-                  reset();
-                  show({ message });
-                }}
-              />
-              <Button
-                variant="quiet"
-                size="sm"
-                disabled={sel.count === 0 || busy}
-                onClick={() => setAddIds({ target: sel.target(scope), count: sel.count })}
-              >
-                Add to album
-              </Button>
-              <Button
-                variant="quiet"
-                size="sm"
-                disabled={sel.count === 0 || busy}
-                onClick={() => setShareTarget(shareTargetOf(sel.target(scope), sel.count))}
-              >
-                Share
-              </Button>
-              {petsOn && (
-                <Button
-                  variant="quiet"
-                  size="sm"
-                  disabled={sel.count === 0 || busy || sel.all}
-                  title={sel.all ? "Choose the photos one by one to name a pet" : undefined}
-                  onClick={() => setNamingPet([...sel.ids])}
-                >
-                  Name pet…
-                </Button>
-              )}
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={sel.count === 0 || busy}
-                onClick={() => (sel.all ? setConfirmed(true) : void trashSelected())}
-              >
-                Move to trash
-              </Button>
-            </SelectionBar>
+            />
           )}
           <Grid
             items={tiles}
@@ -1013,7 +1116,7 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
           items={tiles}
           index={Math.min(open, tiles.length - 1)}
           onIndexChange={openAt}
-          onClose={() => setOpen(null)}
+          onClose={closeLightbox}
           loadDetail={api.getAsset}
           loadDetails={api.getDetails}
           onTrash={(it) => void trashOne(it)}
@@ -1023,6 +1126,9 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
           onFavorite={(it, favorite) => void setFavorite([it.id], favorite)}
           onRate={(it, n) => void rateOne(it, n)}
           onSimilar={(it) => navigate(similarUrl(it.id))}
+          onArchive={(it) => void archiveIds([it.id], it.archived !== true)}
+          onHide={(it) => void hidePhotos([it.id])}
+          onEdited={editedInViewer}
         />
       )}
       {confirmed && (
@@ -1061,6 +1167,7 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
           }}
         />
       )}
+      {tools.node}
       {toast}
     </>
   );

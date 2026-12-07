@@ -2,25 +2,15 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   type LucideIcon,
   Archive,
-  ArchiveRestore,
-  BookImage,
   Clock,
-  Download,
-  Eye,
   EyeOff,
   FolderUp,
   Heart,
   ImagePlus,
   Layers,
   Loader2,
-  Pencil,
-  PawPrint,
   Play,
-  Share2,
   SlidersHorizontal,
-  Star,
-  Tag,
-  Trash2,
   Upload,
   ZoomIn,
   ZoomOut,
@@ -39,14 +29,12 @@ import type { StackView } from "../components/StackBar";
 import { usePrefs } from "../usePrefs";
 import { archiveMessage, emptyView, pageTitle, type ViewKind } from "../viewText";
 import { SelectionBar, type BarAction } from "../components/SelectionBar";
-import { RateDialog } from "../components/RateTools";
 import { useZip } from "../components/ZipButton";
-import { TagDialog } from "../components/TagDialog";
-import { EditDialog, type EditKind } from "../components/EditDialog";
+import { useBulkTools } from "../components/BulkTools";
+import { selectionActions } from "../components/selectionActions";
 import { ShareDialog, shareTargetOf, type ShareTarget } from "../components/ShareDialog";
 import { NamePetSheet, petNamedToast } from "../components/NamePetSheet";
 import { usePetsEnabled } from "../usePets";
-import { MAX_BULK_IDS } from "../api";
 import { useHeaderHeight } from "../components/headerHeight";
 import { TimelineGrid } from "../components/TimelineGrid";
 import { useToast } from "../components/Toast";
@@ -62,7 +50,6 @@ import { Button } from "../ui/Button";
 import { cn } from "../ui/cn";
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from "../ui/Menu";
 import { MenuRadioGroup, MenuRadioItem } from "../ui/MenuRadio";
-import { Sheet } from "../ui/Sheet";
 import { useDesktop } from "../ui/useMedia";
 import { PAGE, useTimeline } from "../useTimeline";
 import { filesFromDrop } from "../upload/files";
@@ -144,8 +131,6 @@ function LibraryView({
   const dragDepth = useRef(0);
   const picker = useUploadPicker();
   const slideshow = useSlideshow();
-  const [rateOpen, setRateOpen] = useState(false);
-  const [tagOpen, setTagOpen] = useState(false);
   // Rows that keep each photo's shape on a desktop, square crops on a phone.
   const gridStyle: GridStyle = useDesktop() ? "justified" : "square";
   const [density, setDensity] = useDensity(gridStyle);
@@ -160,9 +145,6 @@ function LibraryView({
   const petsOn = usePetsEnabled() === true;
   const [albumsVersion, setAlbumsVersion] = useState(0);
   const { toast, show } = useToast();
-  // "Edit" of the selection: choose what, then the editor (a date shift, one location, one caption for all).
-  const [editMenu, setEditMenu] = useState(false);
-  const [editKind, setEditKind] = useState<EditKind | null>(null);
 
   const selectedRef = useRef<ReadonlySet<string>>(new Set());
   const tl = useTimeline({ view: { favorite: favorites, archived: archive, hidden, sort, stacks }, keep: () => selectedRef.current });
@@ -641,9 +623,30 @@ function LibraryView({
     else trashSelected();
   }, [sel.all, trashSelected]);
 
+  // Rate, Tag and Edit of the selection (shared with Search): each leaves selection mode, re-reads the page and tells the owner.
+  const tools = useBulkTools({
+    target: bulkTarget(),
+    count: sel.count,
+    onRated: (_rating, message) => {
+      sel.setSelecting(false);
+      void refresh();
+      show({ message });
+    },
+    onRateError: (e) => failure(e, "Couldn’t rate."),
+    onTagged: (message) => {
+      sel.setSelecting(false);
+      void refresh();
+      show({ message });
+    },
+    onEdited: (r) => {
+      sel.setSelecting(false);
+      void refresh();
+      show({ message: `${r.updated.toLocaleString("en-US")} ${r.updated === 1 ? "photo" : "photos"} updated` });
+    },
+  });
   // Keyboard: Escape clears the selection (then leaves selection mode); Delete asks, then trashes the selection.
   useEffect(() => {
-    if (open !== null || confirmTrash || addIds !== null || shareTarget !== null || namingPet !== null || rateOpen || tagOpen || editMenu || editKind !== null) return; // the lightbox and the dialogs own the keyboard
+    if (open !== null || confirmTrash || addIds !== null || shareTarget !== null || namingPet !== null || tools.active) return; // the lightbox and the dialogs own the keyboard
     function onKey(e: KeyboardEvent) {
       const t = e.target as HTMLElement | null;
       if (t?.closest("input, textarea, select, [contenteditable]")) return;
@@ -658,7 +661,7 @@ function LibraryView({
     }
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, confirmTrash, addIds, shareTarget, namingPet, rateOpen, tagOpen, editMenu, editKind, sel]);
+  }, [open, confirmTrash, addIds, shareTarget, namingPet, tools.active, sel]);
 
   // Stacking by hand: the selected tiles (a stack's tile brings its photos along) become one stack with the first as its cover.
   const stackSelected = useCallback(async () => {
@@ -803,84 +806,40 @@ function LibraryView({
   }
 
   const none = sel.count === 0 || bulkBusy;
-  const actions: BarAction[] = [
-    {
-      id: "favorite",
-      label: allSelectedFavorite ? "Unfavorite" : "Favorite",
-      icon: <Heart className={allSelectedFavorite ? "fill-current" : undefined} />,
-      onSelect: favoriteSelected,
-      disabled: none,
-    },
-    {
-      id: "album",
-      label: "Album",
-      ariaLabel: "Add to album",
-      icon: <BookImage />,
-      onSelect: () => setAddIds({ target: bulkTarget(), count: sel.count + hiddenCount }),
-      disabled: none,
-    },
-    {
-      id: "share",
-      label: "Share",
-      icon: <Share2 />,
-      onSelect: () => setShareTarget(shareTargetOf(bulkTarget(), sel.count + hiddenCount)),
-      disabled: none,
-    },
-    {
-      id: "download",
-      label: zip.busy ? "Preparing…" : "Download",
-      title: "Download the originals as one ZIP",
-      icon: <Download />,
-      onSelect: () => void zip.start(),
-      disabled: sel.count === 0 || zip.busy,
-    },
-    { id: "tag", label: "Tag", icon: <Tag />, onSelect: () => setTagOpen(true), disabled: none },
-    { id: "rate", label: "Rate", icon: <Star />, onSelect: () => setRateOpen(true), disabled: none },
-  ];
-  if (petsOn) {
-    actions.push({
-      id: "pet",
-      label: "Name pet…",
-      icon: <PawPrint />,
-      title: sel.all ? "Choose the photos one by one to name a pet" : undefined,
+  const actions: BarAction[] = selectionActions({
+    count: sel.count,
+    none,
+    allFavorite: allSelectedFavorite,
+    onFavorite: favoriteSelected,
+    onAlbum: () => setAddIds({ target: bulkTarget(), count: sel.count + hiddenCount }),
+    onShare: () => setShareTarget(shareTargetOf(bulkTarget(), sel.count + hiddenCount)),
+    zip,
+    onTag: tools.openTag,
+    onRate: tools.openRate,
+    pet: {
+      on: petsOn,
+      all: sel.all,
       onSelect: () => {
         const t = bulkTarget();
         if (!isScope(t)) setNamingPet([...t]);
       },
-      disabled: none || sel.all,
-    });
-  }
-  if (kind === "library") {
-    actions.push({
-      id: "stack",
-      label: "Stack",
-      icon: <Layers />,
-      title: STACK_MESSAGES.needTwo,
-      onSelect: () => void stackSelected(),
-      disabled: bulkBusy || !canStack(items, sel.selected, sel.all),
-    });
-  }
-  if (!hidden) {
-    actions.push({
-      id: "archive",
-      label: archive ? "Restore" : "Archive",
-      icon: archive ? <ArchiveRestore /> : <Archive />,
-      onSelect: archiveSelected,
-      disabled: none,
-    });
-  }
-  actions.push(
-    { id: "hide", label: hidden ? "Unhide" : "Hide", icon: hidden ? <Eye /> : <EyeOff />, onSelect: hideSelected, disabled: none },
-    {
-      id: "edit",
-      label: "Edit",
-      icon: <Pencil />,
-      title: sel.count > MAX_BULK_IDS ? `Edit at most ${MAX_BULK_IDS} photos at a time` : undefined,
-      onSelect: () => setEditMenu(true),
-      disabled: none || sel.count > MAX_BULK_IDS,
     },
-    { id: "trash", label: "Trash", ariaLabel: "Move to trash", icon: <Trash2 />, onSelect: onTrashClick, disabled: none, danger: true, pinned: true },
-  );
+    extra:
+      kind === "library"
+        ? {
+            id: "stack",
+            label: "Stack",
+            icon: <Layers />,
+            title: STACK_MESSAGES.needTwo,
+            onSelect: () => void stackSelected(),
+            disabled: bulkBusy || !canStack(items, sel.selected, sel.all),
+          }
+        : null,
+    archive: hidden ? null : { restore: archive, onSelect: archiveSelected },
+    hide: { unhide: hidden, onSelect: hideSelected },
+    onEdit: tools.openEdit,
+    onTrash: onTrashClick,
+  });
 
   const canSlideshow = kind === "library" || kind === "favorites" || kind === "archive";
   return (
@@ -1044,73 +1003,7 @@ function LibraryView({
           }}
         />
       )}
-      <Sheet
-        open={editMenu}
-        onOpenChange={setEditMenu}
-        size="sm"
-        title="Edit photos"
-        description={photos(sel.count)}
-        footer={
-          <Button variant="secondary" onClick={() => setEditMenu(false)}>
-            Cancel
-          </Button>
-        }
-      >
-        <div className="flex flex-col gap-1">
-          {([["date", "Adjust date and time"], ["location", "Set location"], ["caption", "Add a caption"]] as const).map(([k, l]) => (
-            <button
-              key={k}
-              type="button"
-              className="flex min-h-12 items-center rounded-xl px-3 text-left text-[0.9375rem] hover:bg-surface"
-              onClick={() => {
-                setEditMenu(false);
-                setEditKind(k);
-              }}
-            >
-              {l}
-            </button>
-          ))}
-        </div>
-      </Sheet>
-      {editKind !== null && (
-        <EditDialog
-          kind={editKind}
-          target={bulkTarget()}
-          count={sel.count}
-          onClose={() => setEditKind(null)}
-          onDone={(r) => {
-            setEditKind(null);
-            sel.setSelecting(false);
-            void refresh();
-            show({ message: `${r.updated.toLocaleString("en-US")} ${r.updated === 1 ? "photo" : "photos"} updated` });
-          }}
-        />
-      )}
-      <RateDialog
-        open={rateOpen}
-        onOpenChange={setRateOpen}
-        target={bulkTarget()}
-        count={sel.count}
-        onDone={(_r, _n, message) => {
-          sel.setSelecting(false);
-          void refresh();
-          show({ message });
-        }}
-        onError={(e) => failure(e, "Couldn’t rate.")}
-      />
-      {tagOpen && (
-        <TagDialog
-          target={bulkTarget()}
-          count={sel.count}
-          onClose={() => setTagOpen(false)}
-          onDone={(r) => {
-            setTagOpen(false);
-            sel.setSelecting(false);
-            void refresh();
-            show({ message: r.message });
-          }}
-        />
-      )}
+      {tools.node}
       {shareTarget !== null && <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />}
       {namingPet !== null && (
         <NamePetSheet
