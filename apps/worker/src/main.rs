@@ -155,18 +155,17 @@ async fn main() -> Result<()> {
     // model is read and nothing is held. On, its models (about 70 MB resident while loaded) are outside the decode budget like the
     // others; each job holds `faces::TRANSIENT_BYTES` of it. Without the model files the `faces` jobs stay queued.
     let faces_on = cyanotype_core::faces::enabled();
+    let faces_threads = env_parse("WORKER_FACES_THREADS", DEFAULT_EMBED_THREADS).max(1);
     if faces_on {
         tracing::info!(
             model = faces_model.name,
             recognizer = faces_model.setting,
             "face recognizer"
         );
+        faces::announce(faces_model, faces_threads);
     }
     let faces_task = if faces_on && faces::model_installed(faces_model) {
-        let finder = Arc::new(faces::Finder::new(
-            env_parse("WORKER_FACES_THREADS", DEFAULT_EMBED_THREADS).max(1),
-            faces_model,
-        ));
+        let finder = Arc::new(faces::Finder::new(faces_threads, faces_model));
         let waker = jobs::JobWaker::spawn(&db_cfg.url);
         Some(tokio::spawn(faces::run_loop(
             ctx.clone(),

@@ -6,6 +6,7 @@ import { ago, countLabel } from "../../storageText";
 import { Card, FormError, Loading, Mono } from "../../settings/kit";
 import { Button } from "../../ui/Button";
 import { cn } from "../../ui/cn";
+import { FacesCard } from "./FacesCard";
 import { IntegrityCard } from "./IntegrityCard";
 
 const REFRESH_MS = 15_000;
@@ -68,6 +69,7 @@ export function HealthPage() {
           <Queue h={h} busy={busy} onRetry={(k) => void retry(k)} note={note} />
           <IntegrityCard />
           <Workers h={h} />
+          {h.faces && <FacesCard faces={h.faces} />}
           <Backup h={h} />
           <Sizes h={h} />
           <Version h={h} />

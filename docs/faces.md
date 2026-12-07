@@ -374,6 +374,9 @@ WebFace600K and published by InsightFace as `w600k_mbf.onnx` (MobileFaceNet, 14 
 not that such faces are fingerprinted, the job's minimum is still 32 px.) What they buy: fewer people split in two and fewer look-alikes joined, most visibly for small and for older photos.
 What they cost: MobileFaceNet nothing worth speaking of (it is faster than SFace); ResNet-50 about five times the CPU time of SFace per face, about twice per photo (243 ms against 121 ms median, with the detector), and roughly **200 MB more memory** while it works.
 
+Admins can see which recognizer is running, whether its weights are in place, the library's scan progress and the worker's last download error in **Admin > Health > Face recognition**
+(read only; `docs/admin.md`, "Health"), and while SFace is active that card suggests this change with the lines to copy. The setting stays in the env file.
+
 ### The licence, in plain words
 
 InsightFace's models are published for **non-commercial research purposes only** (`github.com/deepinsight/insightface#license`: "The training data containing the annotation (and the models trained with these data)

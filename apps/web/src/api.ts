@@ -205,8 +205,38 @@ export interface AuditPage {
   actions: string[];
 }
 
+/** The `faces` card of GET /assets/admin/health (docs/faces.md): read only, from the environment and the worker's heartbeat. */
+export interface FacesHealth {
+  enabled: boolean;
+  recognizer: {
+    /** The `FACES_RECOGNIZER` value: sface, arcface-mbf or arcface-r50. */
+    setting: string;
+    label: string;
+    model: string;
+    dimension: number;
+    licence: string;
+    insightface: boolean;
+    /** Resident memory of the worker with this model loaded and used, MB (measured). */
+    resident_mb: number;
+  };
+  settings: { name: string; value: string | number | null }[];
+  /** Library-wide scan of the active model; null while faces are off. */
+  progress: { scanned: number; total: number; found: number; queued: number; running: number; failed: number; model: string; percent: number } | null;
+  worker: {
+    host: string;
+    reporting: boolean;
+    recognizer: string | null;
+    threads: number | null;
+    weights_present: boolean | null;
+    last_download_error: string | null;
+    last_download_error_at: string | null;
+    memory_limit_bytes: number | null;
+  } | null;
+}
+
 /** GET /assets/admin/health */
 export interface Health {
+  faces?: FacesHealth;
   version: { assets: string; workers: { host: string; version: string | null; reporting: boolean }[] };
   queue: { kind: string; queued: number; running: number; failed: number; oldest_queued_age_secs: number }[];
   stalled_seconds: number;

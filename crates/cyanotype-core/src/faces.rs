@@ -44,6 +44,11 @@ pub struct Model {
     pub thresholds: Thresholds,
     /// InsightFace weights: non-commercial licence accepted with `FACES_ACCEPT_INSIGHTFACE_LICENSE`, downloaded at run time.
     pub insightface: bool,
+    /// For the admin page: a plain name, the licence of the weights, and the worker's resident memory with the model loaded and used (MB,
+    /// measured, docs/faces.md "Cost: time and memory").
+    pub label: &'static str,
+    pub licence: &'static str,
+    pub resident_mb: u32,
 }
 
 /// YuNet (2026-05 export) and SFace (2021-12), `models/faces.lock`: the default, baked into the worker image.
@@ -56,6 +61,9 @@ pub const SFACE: Model = Model {
     input: Input::Raw255,
     thresholds: Thresholds::SFACE,
     insightface: false,
+    label: "SFace (default)",
+    licence: "Apache-2.0",
+    resident_mb: 113,
 };
 /// YuNet and InsightFace's `w600k_mbf` (buffalo_s), opt-in.
 pub const ARCFACE_MBF: Model = Model {
@@ -67,6 +75,9 @@ pub const ARCFACE_MBF: Model = Model {
     input: Input::Signed,
     thresholds: Thresholds::ARCFACE_MBF,
     insightface: true,
+    label: "ArcFace MobileFaceNet",
+    licence: "InsightFace, non-commercial research only",
+    resident_mb: 105,
 };
 /// YuNet and InsightFace's `w600k_r50` (buffalo_l), opt-in.
 pub const ARCFACE_R50: Model = Model {
@@ -78,6 +89,9 @@ pub const ARCFACE_R50: Model = Model {
     input: Input::Signed,
     thresholds: Thresholds::ARCFACE_R50,
     insightface: true,
+    label: "ArcFace ResNet-50",
+    licence: "InsightFace, non-commercial research only",
+    resident_mb: 311,
 };
 pub const MODELS: [&Model; 3] = [&SFACE, &ARCFACE_MBF, &ARCFACE_R50];
 
@@ -497,10 +511,15 @@ pub struct Progress {
 }
 
 pub async fn progress(db: impl PgExecutor<'_>, owner: Uuid, model: &str, version: i32) -> Result<Progress> {
+    progress_of(db, Some(owner), model, version).await
+}
+
+/// [`progress`] of one owner's library, or of everyone's (`None`: the admin page).
+pub async fn progress_of(db: impl PgExecutor<'_>, owner: Option<Uuid>, model: &str, version: i32) -> Result<Progress> {
     let (scanned, total, faces): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(s.asset_id), count(*), coalesce(sum(s.faces), 0)::bigint FROM assets a
          LEFT JOIN face_scans s ON s.asset_id = a.id AND s.model = $2 AND s.version = $3
-         WHERE a.owner_id = $1 AND a.deleted_at IS NULL AND a.primary_id IS NULL AND a.thumbhash IS NOT NULL",
+         WHERE ($1::uuid IS NULL OR a.owner_id = $1) AND a.deleted_at IS NULL AND a.primary_id IS NULL AND a.thumbhash IS NOT NULL",
     )
     .bind(owner)
     .bind(model)

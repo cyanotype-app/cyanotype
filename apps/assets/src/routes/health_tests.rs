@@ -404,3 +404,81 @@ async fn the_accounts_page_marks_disabled_accounts_and_pending_deletions() {
     assert!(by("carol@example.com")["disabled_at"].is_null() && by("carol@example.com")["deletion"].is_null());
     t.teardown().await;
 }
+
+#[tokio::test]
+async fn the_health_card_describes_face_recognition_read_only_without_secrets() {
+    let Some(t) = TestDb::new().await else { return };
+    let (_, admin) = session(&t.pool, "admin@example.com", "admin").await;
+    let (alice, _) = user(&t.pool, "alice@example.com").await;
+    // Off (the default): the card says so and has no progress.
+    let off = app(&t.pool);
+    let (s, h) = send_cookie(&off, "GET", "/assets/admin/health", Some(&admin), None).await;
+    assert_eq!(s, StatusCode::OK, "{h}");
+    assert_eq!(h["faces"]["enabled"], false);
+    assert!(h["faces"]["progress"].is_null() && h["faces"]["worker"].is_null());
+    assert_eq!(h["faces"]["recognizer"]["setting"], "sface");
+    // On: the active recognizer, the library's scan progress, and what the worker says about itself (a download that failed).
+    let a1 = asset(&t.pool, alice, "one.jpg").await;
+    asset(&t.pool, alice, "two.jpg").await;
+    sqlx::query("UPDATE assets SET thumbhash = '\\x01'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    cyanotype_core::faces::store(
+        &t.pool,
+        a1,
+        cyanotype_core::faces::SFACE.name,
+        cyanotype_core::faces::VERSION,
+        &[],
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO server_state (key, value) VALUES ('worker:w1', $1)")
+        .bind(json!({
+            "version": "x", "rss_bytes": 1, "memory_limit_bytes": 1_342_177_280u64,
+            "faces": {"recognizer": "sface", "threads": 2, "weights_present": true,
+                      "last_download_error": "download failed: connection refused", "last_download_error_at": "2026-12-06T10:00:00Z"},
+        }))
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let on = crate::testutil::app_with_people(&t.pool);
+    let (_, h) = send_cookie(&on, "GET", "/assets/admin/health", Some(&admin), None).await;
+    let f = &h["faces"];
+    assert_eq!(f["enabled"], true);
+    assert_eq!(
+        (f["recognizer"]["model"].as_str(), f["recognizer"]["dimension"].as_u64()),
+        (Some("yunet2026may-sface2021dec"), Some(128))
+    );
+    assert_eq!(
+        (f["progress"]["scanned"].as_i64(), f["progress"]["total"].as_i64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(f["progress"]["percent"], 50);
+    assert_eq!(f["worker"]["weights_present"], true);
+    assert_eq!(
+        f["worker"]["last_download_error"],
+        "download failed: connection refused"
+    );
+    assert_eq!(f["worker"]["memory_limit_bytes"], 1_342_177_280u64);
+    let setting = |n: &str| {
+        f["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == n)
+            .unwrap()["value"]
+            .clone()
+    };
+    assert_eq!(setting("FACES_RECOGNIZER"), "sface");
+    assert_eq!(setting("WORKER_FACES_THREADS"), 2);
+    // A member may not read it, and it is nothing but this one admin route.
+    let (_, member) = session(&t.pool, "member@example.com", "member").await;
+    assert_eq!(
+        send_cookie(&on, "GET", "/assets/admin/health", Some(&member), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    t.teardown().await;
+}

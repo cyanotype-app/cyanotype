@@ -48,10 +48,28 @@ pub async fn publish(ctx: &Ctx) -> anyhow::Result<()> {
         "rss_bytes": crate::rss_bytes(),
         "budget_used_bytes": ctx.budget.used_bytes(),
         "budget_total_bytes": ctx.budget.total_bytes(),
+        "memory_limit_bytes": memory_limit_bytes(),
+        "faces": crate::faces::heartbeat(),
     }))
     .execute(&ctx.db)
     .await?;
     Ok(())
+}
+
+/// The container's memory limit, from its cgroup (v2, then v1); `None` when there is none or it cannot be read (nothing is guessed).
+fn memory_limit_bytes() -> Option<u64> {
+    for f in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ] {
+        if let Ok(v) = std::fs::read_to_string(f)
+            && let Ok(n) = v.trim().parse::<u64>()
+        {
+            // cgroup v1 reports "no limit" as a number near i64::MAX; v2 as "max" (which does not parse).
+            return (n < (1 << 60)).then_some(n);
+        }
+    }
+    None
 }
 
 async fn publish_loop(ctx: Arc<Ctx>) {

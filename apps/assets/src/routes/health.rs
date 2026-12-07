@@ -3,7 +3,7 @@
 //! minute (`server_state`), the database's own size, the bucket's `backups/` prefix, and the last bucket check. Nothing calls
 //! Datadog. Admins see kinds, counts, sizes and error text, never file names or owners.
 use axum::{Json, extract::State};
-use cyanotype_core::{admin_tasks, jobs};
+use cyanotype_core::{admin_tasks, faces, jobs};
 use cyanotype_service::{AdminUser, ApiResult, audit};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,6 +71,55 @@ fn version() -> String {
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
+/// The face-recognition card (docs/faces.md, "Better recognizers, opt in"): read only. What this service runs, the settings in effect (the
+/// worker's own come from its heartbeat; nothing is guessed), how far the scan of the library has got, and the worker's last trouble with
+/// the model's weights. No secrets: nothing here is a key, a path or a person.
+async fn faces_card(s: &AppState, workers: &[(String, Value, OffsetDateTime, bool)]) -> ApiResult<Value> {
+    let enabled = s.faces_enabled;
+    let m = s.faces_model;
+    let recognizer = json!({
+        "setting": m.setting, "label": m.label, "model": m.name, "dimension": m.dim,
+        "licence": m.licence, "insightface": m.insightface, "resident_mb": m.resident_mb,
+    });
+    // The worker that reports faces (a fresh heartbeat wins).
+    let reporting = workers
+        .iter()
+        .filter(|(_, v, _, _)| v.get("faces").is_some_and(|f| !f.is_null()))
+        .max_by_key(|(_, _, at, fresh)| (*fresh, *at));
+    let worker = reporting.map(|(host, v, _, fresh)| {
+        let f = &v["faces"];
+        json!({
+            "host": host, "reporting": fresh,
+            "recognizer": f.get("recognizer"),
+            "threads": f.get("threads"),
+            "weights_present": f.get("weights_present"),
+            "last_download_error": f.get("last_download_error"),
+            "last_download_error_at": f.get("last_download_error_at"),
+            "memory_limit_bytes": v.get("memory_limit_bytes"),
+        })
+    });
+    let env_on = |k: &str| i32::from(faces::parse_enabled(std::env::var(k).ok().as_deref())).to_string();
+    let settings = json!([
+        {"name": "FACES_ENABLED", "value": env_on("FACES_ENABLED")},
+        {"name": "FACES_RECOGNIZER", "value": m.setting},
+        {"name": "FACES_ACCEPT_INSIGHTFACE_LICENSE", "value": env_on("FACES_ACCEPT_INSIGHTFACE_LICENSE")},
+        {"name": "WORKER_FACES_THREADS", "value": worker.as_ref().and_then(|w| w.get("threads")).cloned()},
+    ]);
+    let progress = if enabled {
+        let p = super::processing::faces_progress(&s.db, None, true, m).await?;
+        serde_json::to_value(p).map_err(|e| anyhow::anyhow!(e))?
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "enabled": enabled,
+        "recognizer": recognizer,
+        "settings": settings,
+        "progress": progress,
+        "worker": worker,
+    }))
+}
+
 pub(super) async fn health(State(s): State<AppState>, _admin: AdminUser) -> ApiResult<Json<Value>> {
     let queue = jobs::queue_stats(&s.db).await?;
     let stalled = jobs::stalled_seconds(&s.db).await.unwrap_or(0.0);
@@ -106,6 +155,7 @@ pub(super) async fn health(State(s): State<AppState>, _admin: AdminUser) -> ApiR
         }))
     });
 
+    let faces_card = faces_card(&s, &workers).await?;
     Ok(Json(json!({
         "version": {
             "assets": version(),
@@ -128,6 +178,7 @@ pub(super) async fn health(State(s): State<AppState>, _admin: AdminUser) -> ApiR
             "budget_used_bytes": v.get("budget_used_bytes"),
             "budget_total_bytes": v.get("budget_total_bytes"),
         })).collect::<Vec<_>>(),
+        "faces": faces_card,
         "backup": backups(&s).await,
         "storage": {
             "database_bytes": db_size,

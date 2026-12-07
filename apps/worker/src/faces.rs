@@ -94,6 +94,54 @@ pub fn config(threads: usize) -> EngineConfig {
     }
 }
 
+/// What the faces loop tells the admin page, published with the worker's heartbeat (`admin::publish`): the recognizer and threads it runs,
+/// whether the weights are on disk, and the last time they could not be had (a failed download, a missing file).
+struct Status {
+    model: Option<&'static Model>,
+    threads: usize,
+    error: Option<(String, time::OffsetDateTime)>,
+}
+static STATUS: Mutex<Status> = Mutex::new(Status {
+    model: None,
+    threads: 0,
+    error: None,
+});
+
+/// Say which recognizer and how many threads this worker runs, for the heartbeat (also when its model files are missing).
+pub fn announce(model: &'static Model, threads: usize) {
+    let mut st = STATUS.lock().unwrap_or_else(|p| p.into_inner());
+    st.model = Some(model);
+    st.threads = threads;
+}
+
+fn note_unavailable(e: &anyhow::Error) {
+    let msg: String = format!("{e:#}").chars().take(300).collect();
+    STATUS.lock().unwrap_or_else(|p| p.into_inner()).error = Some((msg, time::OffsetDateTime::now_utc()));
+}
+
+fn note_available() {
+    STATUS.lock().unwrap_or_else(|p| p.into_inner()).error = None;
+}
+
+/// The `faces` part of the worker's heartbeat; `None` while this worker does not scan faces.
+pub fn heartbeat() -> Option<serde_json::Value> {
+    let st = STATUS.lock().unwrap_or_else(|p| p.into_inner());
+    let m = st.model?;
+    let dir = if m.insightface {
+        face_download::download_dir()
+    } else {
+        model_dir()
+    };
+    let rfc = |t: time::OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).ok();
+    Some(serde_json::json!({
+        "recognizer": m.setting,
+        "threads": st.threads,
+        "weights_present": dir.join(m.recognizer_file).exists(),
+        "last_download_error": st.error.as_ref().map(|(e, _)| e),
+        "last_download_error_at": st.error.as_ref().and_then(|(_, t)| rfc(*t)),
+    }))
+}
+
 /// The (lazily loaded) networks.
 pub struct Finder {
     /// The recognizer this worker runs (`FACES_RECOGNIZER`, resolved once at start).
@@ -108,6 +156,7 @@ pub struct Finder {
 
 impl Finder {
     pub fn new(threads: usize, model: &'static Model) -> Self {
+        announce(model, threads);
         Self {
             model,
             threads,
@@ -236,6 +285,7 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
         // network, a bad file) is logged here and tried again later with a growing pause, and costs no job an attempt. Only this loop waits.
         if !finder.loaded() && matches!(jobs::runnable_waiting(&ctx.db, &[jobs::KIND_FACES]).await, Ok(true)) {
             if let Err(e) = finder.ready().await {
+                note_unavailable(&e);
                 tracing::error!(
                     error = %format!("{e:#}"),
                     model = finder.model.name,
@@ -247,6 +297,7 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
                 download_pause = (download_pause * 2).min(DOWNLOAD_PAUSE_MAX);
                 continue;
             }
+            note_available();
             download_pause = DOWNLOAD_PAUSE;
         }
         let permit = busy.clone().acquire_owned().await;
@@ -470,6 +521,29 @@ mod tests {
     #[test]
     fn a_preview_that_is_not_a_webp_is_not_decodable() {
         assert!(webp::Decoder::new(b"GIF89a....").decode().is_none());
+    }
+
+    #[test]
+    fn the_heartbeat_reports_the_recognizer_and_the_last_trouble_with_its_weights() {
+        announce(&store::ARCFACE_MBF, 2);
+        note_unavailable(&anyhow::anyhow!(
+            "download https://example.invalid/m.onnx: connection refused"
+        ));
+        let h = heartbeat().unwrap();
+        assert_eq!(
+            (h["recognizer"].as_str(), h["threads"].as_u64()),
+            (Some("arcface-mbf"), Some(2))
+        );
+        assert!(
+            h["last_download_error"]
+                .as_str()
+                .unwrap()
+                .contains("connection refused")
+        );
+        assert!(h["last_download_error_at"].is_string());
+        note_available();
+        assert!(heartbeat().unwrap()["last_download_error"].is_null());
+        announce(&store::SFACE, 1);
     }
 
     #[test]
