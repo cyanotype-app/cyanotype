@@ -50,11 +50,11 @@ describe("upload queue and limits", () => {
     const { api, q } = queueWith(async () => {
       throw new ApiError(413, msg, "quota_exceeded", { code: "quota_exceeded" });
     });
-    q.add([file("a.jpg"), file("b.jpg"), file("c.jpg")]);
+    q.add(["a", "b", "c", "d", "e", "f", "g", "h"].map((n) => file(`${n}.jpg`)));
     await settle(q);
     const items = q.getSnapshot();
-    expect(items.map((i) => i.status)).toEqual(["failed", "stopped", "stopped"]);
-    expect(api.checkUpload).toHaveBeenCalledTimes(1); // the others were never sent to the server
+    expect(items.map((i) => i.status)).toEqual(["failed", ...Array<string>(7).fill("stopped")]);
+    expect(api.checkUpload).toHaveBeenCalledTimes(3); // the files being read alongside were asked about too; the rest were never sent to the server
     expect(items.every((i) => i.block?.code === "quota_exceeded" && i.error === msg)).toBe(true);
     const s = q.summary();
     expect((s.failed, s.stopped, s.blocked?.code)).toBe("quota_exceeded");
@@ -95,7 +95,7 @@ describe("upload queue and limits", () => {
     q.retryBlocked();
     await settle(q);
     expect(q.getSnapshot().map((i) => i.status)).toEqual(["done", "done"]);
-    expect(api.checkUpload).toHaveBeenCalledTimes(3);
+    expect(api.checkUpload).toHaveBeenCalledTimes(4); // both were read together and refused, then both again
     expect(q.summary().blocked).toBeNull();
   });
 
@@ -155,7 +155,7 @@ describe("UploadTray", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
     expect(await screen.findByLabelText("Your limits")).toHaveTextContent("Storage 4.0 GB of 5.0 GB");
     await user.click(within(alert).getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(deps.api.checkUpload).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(deps.api.checkUpload).toHaveBeenCalledTimes(4)); // both files, read together, before and after
   });
 
   it("warns at 80 % of the storage while a batch runs", async () => {

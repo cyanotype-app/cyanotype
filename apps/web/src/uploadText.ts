@@ -83,6 +83,8 @@ export function rowLabel(i: Pick<UploadItem, "status" | "progress" | "error">): 
       return `Reading ${Math.round(i.progress * 100)}%`;
     case "checking":
       return "Checking";
+    case "ready":
+      return "Up next";
     case "uploading":
       return `${Math.round(i.progress * 100)}%`;
     case "done":

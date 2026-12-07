@@ -1,11 +1,14 @@
 // Browser upload queue: hash -> check (proxy transport) -> PUT missing parts -> complete.
+// Two stages with their own limits: files are read and checked ahead of the uploads, so a sending slot never waits on a disk read and a
+// run of files the library already has does not hold the uploads up.
 // Framework-free so it can be tested without React; UploadProvider adapts it to the UI.
-import { ApiError, type Api, type CheckRequest, type DonePart } from "../api";
+import { ApiError, type Api, type CheckRequest, type CheckResponse, type DonePart } from "../api";
 import { contentTypeOf } from "./files";
 import type { UploadBlock } from "../limitsText";
 
 /** `stopped`: not started because the account's quota or daily cap refused an earlier file (see `UploadItem.block`). */
-export type UploadStatus = "queued" | "hashing" | "checking" | "uploading" | "done" | "duplicate" | "failed" | "stopped";
+/** `ready`: read and checked, the library does not have it, waiting for a sending slot. */
+export type UploadStatus = "queued" | "hashing" | "checking" | "ready" | "uploading" | "done" | "duplicate" | "failed" | "stopped";
 
 export interface UploadItem {
   id: number;
@@ -28,7 +31,12 @@ export interface QueueDeps {
   hash: (file: File, onProgress: (done: number) => void) => Promise<string>;
   /** Backoff before retry `attempt` (1-based); tests pass 0. */
   delay?: (attempt: number) => Promise<void>;
+  /** Files sending at once. */
   fileConcurrency?: number;
+  /** Files being read and checked at once, ahead of the sending ones. */
+  readConcurrency?: number;
+  /** Stop reading ahead while this many files are checked and waiting to send: their upload sessions are open on the server and count towards the daily cap. */
+  readAhead?: number;
   partConcurrency?: number;
   maxAttempts?: number;
   /** Clock for the batch's elapsed time; tests pass a fake. */
@@ -87,12 +95,17 @@ export interface Summary {
 export class UploadQueue {
   private items: UploadItem[] = [];
   private nextId = 1;
-  private running = 0;
+  private reading = 0;
+  private sending = 0;
+  /** What the server said about a file that is `ready`: which parts to send where. */
+  private plans = new Map<number, UploadPlan>();
   private listeners = new Set<() => void>();
   private doneListeners = new Set<(item: UploadItem) => void>();
   private snapshot: readonly UploadItem[] = [];
   private readonly parts: Semaphore;
   private readonly fileLimit: number;
+  private readonly readLimit: number;
+  private readonly readAhead: number;
   private readonly maxAttempts: number;
   private readonly delay: (attempt: number) => Promise<void>;
   private readonly now: () => number;
@@ -102,6 +115,8 @@ export class UploadQueue {
 
   constructor(private deps: QueueDeps) {
     this.fileLimit = deps.fileConcurrency ?? 2;
+    this.readLimit = deps.readConcurrency ?? 2;
+    this.readAhead = deps.readAhead ?? 4;
     this.parts = new Semaphore(deps.partConcurrency ?? 3);
     this.maxAttempts = deps.maxAttempts ?? 4;
     this.delay = deps.delay ?? defaultDelay;
@@ -171,7 +186,7 @@ export class UploadQueue {
   }
 
   get active() {
-    return this.items.some((i) => ["queued", "hashing", "checking", "uploading"].includes(i.status));
+    return this.items.some((i) => ["queued", "hashing", "checking", "ready", "uploading"].includes(i.status));
   }
 
   summary(): Summary {
@@ -207,29 +222,65 @@ export class UploadQueue {
   }
 
   private pump() {
-    while (this.running < this.fileLimit) {
+    // Sending first: a file that is ready never waits behind a read.
+    while (this.sending < this.fileLimit) {
+      const next = this.items.find((i) => i.status === "ready");
+      if (!next) break;
+      const plan = this.plans.get(next.id);
+      this.plans.delete(next.id);
+      if (!plan) {
+        this.patch(next, { status: "failed", error: "Upload failed." }); // cannot happen: a ready file always has its plan
+        continue;
+      }
+      this.sending++;
+      this.patch(next, { status: "uploading", progress: 0 });
+      void this.send(next.id, plan).finally(() => {
+        this.sending--;
+        this.pump();
+      });
+    }
+    // Then read ahead, in the order the files were added, until enough are waiting to send. Sending slots with nothing to send read too:
+    // through a run of files the library already has, every slot is checking.
+    while (this.reading < this.readLimit + Math.max(0, this.fileLimit - this.sending)) {
+      const waiting = this.items.reduce((n, i) => n + (i.status === "ready" ? 1 : 0), 0);
+      if (waiting >= this.readAhead) return;
       const next = this.items.find((i) => i.status === "queued");
       if (!next) return;
-      this.running++;
+      this.reading++;
       this.patch(next, { status: "hashing", progress: 0 });
-      void this.process(next.id).finally(() => {
-        this.running--;
+      void this.read(next.id).finally(() => {
+        this.reading--;
         this.pump();
       });
     }
   }
 
-  private async process(id: number) {
-    const set = (p: Partial<UploadItem>) => {
-      const cur = this.current(id);
-      if (cur) this.patch(cur, p);
-    };
+  private set(id: number, p: Partial<UploadItem>) {
+    const cur = this.current(id);
+    if (cur) this.patch(cur, p);
+  }
+
+  private fail(id: number, e: unknown) {
+    const block = blockOf(e);
+    if (block) {
+      // Every further file would be refused too: stop the ones not started and say why, once. Files already checked were accepted and go on.
+      this.items = this.items.map((i) => (i.status === "queued" ? { ...i, status: "stopped", error: block.message, block } : i));
+      // Files read alongside this one are refused for the same reason: one says so, the others count as not started.
+      const told = this.items.some((i) => i.id !== id && i.status === "failed" && i.block);
+      this.set(id, { status: told ? "stopped" : "failed", error: block.message, block });
+      return;
+    }
+    this.set(id, { status: "failed", error: e instanceof Error ? e.message : "Upload failed." });
+  }
+
+  /** Stage one: read the file (its sha256) and ask the server about it. It ends as a duplicate, as `ready` with a plan, or failed. */
+  private async read(id: number) {
     const file = this.current(id)!.file;
     const takeoutOf = this.current(id)!.takeout;
     try {
       if (file.size === 0) throw new Error("The file is empty.");
-      const sha256 = await this.deps.hash(file, (d) => set({ progress: d / file.size }));
-      set({ status: "checking", progress: 1 });
+      const sha256 = await this.deps.hash(file, (d) => this.set(id, { progress: d / file.size }));
+      this.set(id, { status: "checking", progress: 1 });
       const takeout = await takeoutOf?.();
       const check = await this.deps.api.checkUpload({
         sha256,
@@ -241,9 +292,22 @@ export class UploadQueue {
         ...(takeout ? { takeout } : {}),
       });
       if (check.status === "exists") {
-        set({ status: "duplicate", progress: 1, assetId: check.asset_id });
+        this.set(id, { status: "duplicate", progress: 1, assetId: check.asset_id });
         return;
       }
+      if (!this.current(id)) return; // cleared meanwhile
+      this.plans.set(id, check);
+      this.set(id, { status: "ready", progress: 0 });
+    } catch (e) {
+      this.fail(id, e);
+    }
+  }
+
+  /** Stage two: send the parts the server does not have and complete the upload. */
+  private async send(id: number, check: UploadPlan) {
+    const set = (p: Partial<UploadItem>) => this.set(id, p);
+    const file = this.current(id)!.file;
+    try {
       const have = new Map<number, number>(); // bytes sent per part, for the progress bar
       const partLen = (n: number) => Math.min(check.part_size, file.size - (n - 1) * check.part_size);
       let resumed = 0;
@@ -294,19 +358,12 @@ export class UploadQueue {
         this.doneListeners.forEach((l) => l(item));
       }
     } catch (e) {
-      const block = blockOf(e);
-      if (block) {
-        // Every further file would be refused too: stop the ones not started and say why, once.
-        this.items = this.items.map((i) =>
-          i.status === "queued" ? { ...i, status: "stopped", error: block.message, block } : i,
-        );
-        set({ status: "failed", error: block.message, block });
-        return;
-      }
-      set({ status: "failed", error: e instanceof Error ? e.message : "Upload failed." });
+      this.fail(id, e);
     }
   }
 }
+
+type UploadPlan = Extract<CheckResponse, { status: "upload" }>;
 
 const FINISHED: UploadStatus[] = ["done", "duplicate", "failed", "stopped"];
 
@@ -353,15 +410,15 @@ export function summarize(items: readonly UploadItem[]): Summary {
 }
 
 /**
- * The tray's order: while the batch runs, files in flight first (sending before reading), then queued, then finished;
+ * The tray's order: while the batch runs, files in flight first (sending before reading), then the ones up next, then queued, then finished;
  * once it is over, failed files first so they are the first thing seen. Stable within each group, one pass.
  */
 export function orderItems(items: readonly UploadItem[], active: boolean): UploadItem[] {
-  const groups: UploadItem[][] = [[], [], [], [], []];
+  const groups: UploadItem[][] = [[], [], [], [], [], []];
   for (const i of items) {
     let g: number;
-    if (active) g = i.status === "uploading" ? 0 : i.status === "hashing" || i.status === "checking" ? 1 : i.status === "queued" ? 2 : 3;
-    else g = i.status === "failed" ? 0 : i.status === "stopped" ? 1 : 3;
+    if (active) g = i.status === "uploading" ? 0 : i.status === "hashing" || i.status === "checking" ? 1 : i.status === "ready" ? 2 : i.status === "queued" ? 3 : 4;
+    else g = i.status === "failed" ? 0 : i.status === "stopped" ? 1 : 4;
     groups[g]!.push(i);
   }
   return groups.flat();
