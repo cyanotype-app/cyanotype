@@ -142,7 +142,7 @@ describe("UploadQueue", () => {
     expect(api.checkUpload).not.toHaveBeenCalled();
   });
 
-  it("limits files in flight to 2 and parts in flight to 3", async () => {
+  it("limits files sending to 2 and parts in flight to 3, and reads the next file meanwhile", async () => {
     let hashing = 0, maxHashing = 0, parts = 0, maxParts = 0;
     const gate: (() => void)[] = [];
     const { q } = setup(
@@ -173,14 +173,68 @@ describe("UploadQueue", () => {
     q.add([file("a.jpg", 6), file("b.jpg", 6), file("c.jpg", 6)]);
     const statuses = () => q.getSnapshot().map((i) => i.status);
     await vi.waitFor(() => expect(maxParts).toBe(3));
-    expect(statuses().filter((s) => s === "queued")).toHaveLength(1); // third file waits for a slot
+    await vi.waitFor(() => expect(statuses()).toEqual(["uploading", "uploading", "ready"])); // the third is read and checked while it waits for a slot
     while (q.active) {
       gate.splice(0).forEach((r) => r());
       await new Promise((r) => setTimeout(r, 0));
     }
     expect(maxParts).toBe(3);
-    expect(maxHashing).toBeLessThanOrEqual(2);
+    expect(maxHashing).toBeLessThanOrEqual(4); // 2 readers, plus the sending slots while they have nothing to send
     expect(q.getSnapshot().every((i) => i.status === "done")).toBe(true);
+  });
+
+  it("reads ahead of the uploads: files the library has are settled while another is still sending", async () => {
+    const gate: (() => void)[] = [];
+    let n = 0;
+    const checkUpload = vi.fn(async (): Promise<CheckResponse> =>
+      n++ === 0 ? { status: "upload", upload_id: "u", part_size: 10, parts: [{ number: 1, url: "/p/1" }], uploaded: [] } : { status: "exists", asset_id: "old" },
+    );
+    const putPart = vi.fn(async () => {
+      await new Promise<void>((r) => gate.push(r));
+      return { etag: '"e"' };
+    });
+    const { q } = setup({ checkUpload, putPart }, { fileConcurrency: 1, readConcurrency: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5), file("c.jpg", 5), file("d.jpg", 5)]);
+    // The first file is still sending and the three behind it have already been read, checked and found in the library.
+    await vi.waitFor(() => expect(q.getSnapshot().map((i) => i.status)).toEqual(["uploading", "duplicate", "duplicate", "duplicate"]));
+    gate.splice(0).forEach((r) => r());
+    await settle(q);
+    expect(q.summary()).toMatchObject({ done: 1, duplicate: 3 });
+  });
+
+  it("stops reading ahead once enough files are waiting to send, and goes on as they leave", async () => {
+    const gate: (() => void)[] = [];
+    const putPart = vi.fn(async () => {
+      await new Promise<void>((r) => gate.push(r));
+      return { etag: '"e"' };
+    });
+    const { q } = setup({ checkUpload: onePart, putPart }, { fileConcurrency: 1, readConcurrency: 1, readAhead: 2 });
+    q.add([1, 2, 3, 4, 5, 6].map((i) => file(`${i}.jpg`, 5)));
+    const statuses = () => q.getSnapshot().map((i) => i.status);
+    await vi.waitFor(() => expect(statuses()).toEqual(["uploading", "ready", "ready", "queued", "queued", "queued"]));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(statuses().filter((s) => s === "queued")).toHaveLength(3); // no session is opened for a file that is far from its turn
+    gate.splice(0).forEach((r) => r());
+    await vi.waitFor(() => expect(statuses()).toEqual(["done", "uploading", "ready", "ready", "queued", "queued"]));
+    while (q.active) {
+      gate.splice(0).forEach((r) => r());
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(statuses().every((s) => s === "done")).toBe(true);
+  });
+
+  it("a quota refusal stops the files not yet read; the ones read alongside count as not started, and checked ones still send", async () => {
+    let n = 0;
+    const checkUpload = vi.fn(async (): Promise<CheckResponse> => {
+      if (n++ === 0) return { status: "upload", upload_id: "u", part_size: 10, parts: [{ number: 1, url: "/p/1" }], uploaded: [] };
+      throw new ApiError(429, "full", "quota_exceeded");
+    });
+    const { q } = setup({ checkUpload });
+    q.add([1, 2, 3, 4, 5, 6, 7, 8].map((i) => file(`${i}.jpg`, 5)));
+    const items = await settle(q);
+    expect(items[0]?.status).toBe("done");
+    expect(q.summary()).toMatchObject({ done: 1, failed: 1, stopped: 6 });
+    expect(q.summary().blocked?.code).toBe("quota_exceeded");
   });
 
   it("summarises progress and clears finished entries", async () => {
