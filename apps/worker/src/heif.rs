@@ -278,8 +278,8 @@ mod tests {
 
     #[test]
     fn pinned_libheif_version() {
-        // libheif-sys 5.3.1+1.23.1 vendors libheif 1.23.1; bumping the crate must be a deliberate change.
-        assert_eq!(libheif_version(), [1, 23, 1]);
+        // libheif-sys 5.3.2+1.23.7 vendors libheif 1.23.7 (1.23.2 to 1.23.7 are security releases); bumping the crate must be a deliberate change.
+        assert_eq!(libheif_version(), [1, 23, 7]);
     }
 
     const ROT6: &[u8] = include_bytes!("../tests/fixtures/rot6.heic");

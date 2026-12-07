@@ -37,7 +37,7 @@ the same PR.
 HEIC/HEIF/AVIF decoding uses libheif through `libheif-rs` with its `embedded-libheif` feature: the
 libheif sources vendored in the `libheif-sys` crate are compiled by cmake during `cargo build` and linked
 **statically**. The version is therefore pinned by `Cargo.lock` (`libheif-rs =3.0.0` -> `libheif-sys
-5.3.1+1.23.1` = **libheif 1.23.1**; a unit test asserts it). Why this and not Debian's libheif:
+5.3.2+1.23.7` = **libheif 1.23.7**; a unit test asserts it). Why this and not Debian's libheif:
 
 - Debian ships an older libheif (bookworm 1.15.1, trixie 1.19), older than the `libheif-rs` API we use (1.17+), and the system library
   would put the HEIC decoder behind a moving apt version and separate `libheif-plugin-*` packages.

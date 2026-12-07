@@ -13,7 +13,7 @@ ARG RUST_IMAGE=lukemathwalker/cargo-chef:0.1.78-rust-1.99.0-trixie
 
 # ---- chef: Rust toolchain + cargo-chef + the C toolchain -------------------------------
 # The worker's libwebp (webp / libwebp-sys crates) is compiled from bundled C sources and linked
-# statically, and so is libheif (libheif-rs "embedded-libheif": the libheif 1.23.1 sources vendored in
+# statically, and so is libheif (libheif-rs "embedded-libheif": the libheif 1.23.7 sources vendored in
 # the libheif-sys crate, built with cmake), so build-essential + cmake are needed here and nowhere else.
 # libheif's HEVC (HEIC) and AV1 (AVIF) decoders are separate libraries it links dynamically:
 # libde265-dev and libdav1d-dev here, libde265-0 and libdav1d7 in the worker runtime image.
