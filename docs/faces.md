@@ -99,12 +99,29 @@ The numbers in this section and in the list above are **SFace's**. A cosine mean
 | | SFace (measured) | ArcFace MobileFaceNet (**provisional**) | ArcFace ResNet-50 (**provisional**) |
 | --- | --- | --- | --- |
 | same face in the same photo (carrying decisions over) | 0.363 | 0.27 | 0.25 |
-| suggest ("Is this X?") | 0.45 | 0.36 | 0.35 |
-| merge (centres of two groups) | 0.50 | 0.41 | 0.40 |
+| suggest ("Is this X?") | 0.45 | 0.36 | 0.42 |
+| merge (centres of two groups) | 0.50 | 0.41 | 0.43 |
 | link (edges of the grouping graph) | 0.55 | 0.46 | 0.45 |
 | join (a group joins a person) | 0.55 | 0.46 | 0.45 |
 | assign (a face joins a person) | 0.60 | 0.52 | 0.50 |
 | assign margin over the next person | 0.08 | 0.07 | 0.06 |
+
+**A check on one real library** (2026-12, a family library: 1,718 fingerprinted faces in 1,384 photos, 8 named people, 101 faces placed by the owner and 35 refused
+suggestions; the same faces and alignment fingerprinted by each recognizer). It is one library, and most of its labels were made by SFace, which favours SFace in the pair
+measures and counts against it in the owner's-answers one:
+
+| | SFace | ArcFace MobileFaceNet | ArcFace ResNet-50 |
+| --- | --- | --- | --- |
+| same-person pairs kept while 0.1 % of pairs of different named people match | 39.9 % | 64.8 % | 90.9 % |
+| same-person pairs kept while 1 % of pairs of two faces in one photo match | 48.3 % | 65.7 % | 88.8 % |
+| the owner's yes and no told apart (AUC, face against the person's centre) | 0.67 | 0.89 | 0.91 |
+| of 97 faces the owner placed by hand, would join on their own | 55 | 64 | 88 |
+
+Relatives are far more alike than the strangers of the public set: with SFace, 749 pairs of faces of different named people scored 0.45 or more (none on the public set), which is
+where its refused suggestions sat (28 of 35 between 0.45 and 0.60). ResNet-50's `suggest` was raised from 0.35 to **0.42** on these answers (0.35 would have suggested 29 % of the
+refused faces again; 0.42 keeps 84 % of the accepted ones and drops 86 % of the refused); MobileFaceNet's 0.36 was already its best cut (81 % and 91 %). ResNet-50's `merge` moved from 0.40 to
+0.43 with it, because what is done unasked must ask for more than what is suggested; that library leaves room for it (the centres of two different named people were at most 0.31 alike,
+those of two small halves of one person at least 0.76). The other values are unchanged and still provisional.
 
 The ArcFace values are **provisional**. They come from a calibration on this public set (the cosine that gives the same stranger-match risk as SFace's value, then moved toward 0.5, the
 figure Immich runs ArcFace at, for safety). The set is small (22 people, one face per photo) and is not a library, so they should be **re-calibrated on a real, labelled library** before anyone relies on them; until then
@@ -560,7 +577,7 @@ scaled to 1440 px; resident memory is `VmRSS`; the SigLIP 2 tower was not loaded
 *Does it fit the 1280m worker?* SFace and MobileFaceNet: yes, as above (MobileFaceNet is a little smaller). **ArcFace ResNet-50 holds about 200 MB more** than SFace (311 against 113 MB once it has scanned), which is most of the slack the 1280m limit
 had left (640 MB budget + the search models + the face models + libheif and allocator slack). The models are outside the byte budget, so for that model a faces job holds `R50_TRANSIENT_BYTES` of it (the usual 96 MB plus the
 200 MB: while it scans, other jobs get less of the budget) and the model is dropped after **one** idle minute instead of five (`apps/worker/src/faces.rs`). That keeps the worst case inside the limit as far as we could measure but leaves little room: **on a host with memory
-to spare, raise the worker's `mem_limit` to 1536m when you choose `arcface-r50`** (a compose override; the repository's 1280m is unchanged). Not measured: the whole worker at its limit with ResNet-50, the search models and an upload burst together.
+to spare, raise the worker's memory limit to 1536m when you choose `arcface-r50`** (`WORKER_MEM_LIMIT=1536m` in `.env.prod`; the default stays 1280m). Not measured: the whole worker at its limit with ResNet-50, the search models and an upload burst together.
 
 *Backfill of 50,000 photos.* About 105 ms of model time per photo here, plus the preview's decode, its download and the database write (about 40 ms):
 roughly 0.15 s a photo. A shared 2 vCPU VPS with one thread is slower than this machine, by 1.5 to 2 times, and a family library has more faces per photo

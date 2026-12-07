@@ -129,7 +129,7 @@ services:
     # decode budget below + the image tower (about 150 MB resident while its session is loaded, outside the budget)
     # + the text model (about 80 MB resident while loaded, also outside the budget; each text job holds 224 MB of the
     # budget while it runs, and the two models never work at once) + runtime, libheif and allocator slack. It was 1024m before search.
-    mem_limit: 1280m
+    mem_limit: ${WORKER_MEM_LIMIT:-1280m}
     environment:
       <<: [*prod-env, *prod-s3]
       WORKER_HEAVY_CONCURRENCY: ${WORKER_HEAVY_CONCURRENCY:-2}

@@ -71,11 +71,12 @@ impl Thresholds {
         assign: ASSIGN,
         assign_margin: ASSIGN_MARGIN,
     };
-    /// ArcFace ResNet-50 (WebFace600K). Provisional: equal stranger-match risk on the public set, moved toward 0.5 (docs/faces.md).
+    /// ArcFace ResNet-50 (WebFace600K). Provisional: equal stranger-match risk on the public set, moved toward 0.5; `suggest` was raised from
+    /// 0.35 after a check against one real library's answers, and `merge` from 0.40 to stay above it (docs/faces.md).
     pub const ARCFACE_R50: Self = Self {
         same_face: 0.25,
-        suggest: 0.35,
-        merge: 0.40,
+        suggest: 0.42,
+        merge: 0.43,
         link: 0.45,
         join: 0.45,
         assign: 0.50,
