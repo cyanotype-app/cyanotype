@@ -46,6 +46,9 @@ pub struct AppState {
     pub search: Arc<search::SearchState>,
     /// People (docs/faces.md) is on: `FACES_ENABLED`. Off, its routes answer as if they did not exist.
     pub faces_enabled: bool,
+    /// The face recognizer (`FACES_RECOGNIZER`): decides the model id, the index and the thresholds of every people query.
+    #[from_ref(skip)]
+    pub faces_model: &'static cyanotype_core::faces::Model,
     /// Pets (docs/pets.md) is on: `PETS_ENABLED`, on unless it says otherwise. Off, its routes answer as if they did not exist.
     #[from_ref(skip)]
     pub pets_enabled: bool,
@@ -72,6 +75,8 @@ async fn main() -> Result<()> {
     tracing::info!(database = %config::redact_url(&db_cfg.url), s3_bucket = %s3_cfg.bucket, bind_addr = %addr, "starting");
     // Schema is owned by `cyanotype migrate`; services never migrate on boot.
     let search = Arc::new(search::SearchState::from_env()?);
+    // An unknown FACES_RECOGNIZER, or an InsightFace one without FACES_ACCEPT_INSIGHTFACE_LICENSE, stops the service here (also with faces off).
+    let faces_model = cyanotype_core::faces::Model::from_env()?;
     // The check reads SigLIP 2's embeddings: with another search model there is nothing to read them with, and Pets is off.
     let pets_enabled =
         cyanotype_core::pets::enabled() && cyanotype_clip::zeroshot::PetCheck::for_model(search.model).is_some();
@@ -94,6 +99,7 @@ async fn main() -> Result<()> {
         )),
         search,
         faces_enabled: cyanotype_core::faces::enabled(),
+        faces_model,
         pets_enabled,
     };
     tracing::info!(

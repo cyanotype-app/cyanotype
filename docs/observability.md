@@ -109,7 +109,8 @@ configuration in Datadog (distributions would need percentile aggregation enable
 | `cyanotype.worker.rss_bytes` | gauge | | Resident set of the worker process, to read against its container limit (`container.memory.usage` is the cgroup's view). |
 | `cyanotype.embed.duration` | histogram (ms) | `model` | Wall time per photo embedded for search (download of the preview, decode, preprocessing, inference, store), averaged over the batch. |
 | `cyanotype.embed.batch_size` | histogram | `model` | Photos taken together (at most 4; their previews download concurrently, the model runs over them one at a time). Near 4 while a backlog drains, 1 for a trickle of uploads. |
-| `cyanotype.faces.model_loaded` | gauge | | 1 while the face models are in memory (only with `FACES_ENABLED`; loaded by the first `faces` job, dropped after five quiet minutes). |
+| `cyanotype.faces.model_loaded` | gauge | `model` | 1 while the face models are in memory (only with `FACES_ENABLED`; loaded by the first `faces` job, dropped after five quiet minutes, one for `arcface-r50`). `model` is the active recognizer's id. |
+| `cyanotype.faces.model_unavailable` | count | `model` | An opt-in face recognizer could not be downloaded or verified (`FACES_RECOGNIZER`, docs/faces.md): the faces loop logged an error and waits before trying again; no job is touched. |
 | `cyanotype.faces.duration` | histogram (ms) | `model` | Wall time per photo scanned for faces (download of the preview, decode, detection, fingerprints, store). |
 | `cyanotype.faces.per_photo` | histogram | `model` | Faces found per photo scanned. |
 | `cyanotype.faces.model_load_ms` | histogram (ms) | `model` | Time to load the face models (once per load). |

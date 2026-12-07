@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     embeddings::pg_literal,
-    faces::MODEL,
+    faces::Model,
     people_math::{self as pm, Node},
 };
 
@@ -121,7 +121,7 @@ struct Ungrouped {
 }
 
 /// The owner's fingerprinted faces that no person has: of live photos, found by the current model.
-async fn load_ungrouped(db: &PgPool, owner: Uuid) -> Result<Vec<Ungrouped>> {
+async fn load_ungrouped(db: &PgPool, owner: Uuid, m: &Model) -> Result<Vec<Ungrouped>> {
     let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT f.id, f.asset_id, f.embedding::text FROM faces f JOIN assets a ON a.id = f.asset_id
          WHERE f.owner_id = $1 AND f.model = $2 AND f.person_id IS NULL AND NOT f.not_face AND f.embedding IS NOT NULL
@@ -130,13 +130,13 @@ async fn load_ungrouped(db: &PgPool, owner: Uuid) -> Result<Vec<Ungrouped>> {
          ORDER BY f.id",
     )
     .bind(owner)
-    .bind(MODEL)
+    .bind(m.name)
     .fetch_all(db)
     .await?;
     Ok(rows
         .into_iter()
         .filter_map(|(id, asset_id, e)| {
-            let embedding = pm::parse_literal(&e).filter(|v| v.len() == crate::faces::DIM)?;
+            let embedding = pm::parse_literal(&e).filter(|v| v.len() == m.dim)?;
             Some(Ungrouped {
                 id,
                 asset_id,
@@ -159,18 +159,25 @@ async fn tune_index(tx: &mut PgConnection) -> Result<()> {
 }
 
 /// The centre (unit length) of every person's fingerprints, for `person` alone or the owner's whole list.
-pub async fn centres(db: impl PgExecutor<'_>, owner: Uuid, person: Option<Uuid>) -> Result<Vec<(Uuid, Vec<f32>)>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT person_id, avg(embedding::vector(128))::text FROM faces f
+pub async fn centres(
+    db: impl PgExecutor<'_>,
+    owner: Uuid,
+    person: Option<Uuid>,
+    m: &Model,
+) -> Result<Vec<(Uuid, Vec<f32>)>> {
+    let sql = format!(
+        "SELECT person_id, avg(embedding::vector({}))::text FROM faces f
          WHERE owner_id = $1 AND model = $2 AND person_id IS NOT NULL AND embedding IS NOT NULL AND ($3::uuid IS NULL OR person_id = $3)
            AND EXISTS (SELECT 1 FROM face_scans s WHERE s.asset_id = f.asset_id AND s.model = f.model)
          GROUP BY person_id",
-    )
-    .bind(owner)
-    .bind(MODEL)
-    .bind(person)
-    .fetch_all(db)
-    .await?;
+        m.dim
+    );
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(&sql)
+        .bind(owner)
+        .bind(m.name)
+        .bind(person)
+        .fetch_all(db)
+        .await?;
     Ok(rows
         .into_iter()
         .filter_map(|(p, text)| {
@@ -215,12 +222,12 @@ async fn assign_guarded(db: &mut PgConnection, owner: Uuid, person: Uuid, faces:
 /// Step one: each unassigned face joins the person of its nearest known faces when [`pm::choose_person`] says so. All the
 /// decisions are made against the people as they were when the run began (a face that joins now does not become the anchor of the
 /// next one), then applied. Returns the faces that joined.
-async fn assign_nearest(db: &PgPool, owner: Uuid, pool: &[Ungrouped]) -> Result<HashSet<Uuid>> {
+async fn assign_nearest(db: &PgPool, owner: Uuid, pool: &[Ungrouped], m: &Model) -> Result<HashSet<Uuid>> {
     let (known,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM faces WHERE owner_id = $1 AND model = $2 AND person_id IS NOT NULL AND embedding IS NOT NULL)",
     )
     .bind(owner)
-    .bind(MODEL)
+    .bind(m.name)
     .fetch_one(db)
     .await?;
     if !known {
@@ -228,13 +235,14 @@ async fn assign_nearest(db: &PgPool, owner: Uuid, pool: &[Ungrouped]) -> Result<
     }
     let ids: Vec<Uuid> = pool.iter().map(|u| u.id).collect();
     let rejected = rejections(db, &ids).await?;
-    // The predicate and the expression repeat the index's (migration 0029).
+    // The predicate and the expression repeat the index's (migrations 0029 and 0039).
+    let (model, hv, t) = (m.name, m.halfvec(), &m.thresholds);
     let sql = format!(
         "SELECT u.id, n.person_id, n.sim FROM faces u
          CROSS JOIN LATERAL (
-             SELECT f.person_id, 1 - (f.embedding::halfvec(128) <=> u.embedding::halfvec(128)) AS sim FROM faces f
-             WHERE f.model = '{MODEL}' AND f.owner_id = $1 AND f.person_id IS NOT NULL AND f.embedding IS NOT NULL
-             ORDER BY f.embedding::halfvec(128) <=> u.embedding::halfvec(128) LIMIT {}
+             SELECT f.person_id, 1 - (f.embedding::{hv} <=> u.embedding::{hv}) AS sim FROM faces f
+             WHERE f.model = '{model}' AND f.owner_id = $1 AND f.person_id IS NOT NULL AND f.embedding IS NOT NULL
+             ORDER BY f.embedding::{hv} <=> u.embedding::{hv} LIMIT {}
          ) n
          WHERE u.id = ANY($2)",
         pm::NEIGHBOURS
@@ -257,7 +265,7 @@ async fn assign_nearest(db: &PgPool, owner: Uuid, pool: &[Ungrouped]) -> Result<
         for (face, neigh) in by_face {
             let none = HashSet::new();
             let no = rejected.get(&face).unwrap_or(&none);
-            if let Some(p) = pm::choose_person(&neigh, no, pm::ASSIGN, pm::ASSIGN_MARGIN) {
+            if let Some(p) = pm::choose_person(&neigh, no, t.assign, t.assign_margin) {
                 decided.entry(p).or_default().push(face);
             }
         }
@@ -281,10 +289,11 @@ async fn assign_nearest(db: &PgPool, owner: Uuid, pool: &[Ungrouped]) -> Result<
 /// Step two: the faces still without a person are grouped ([`pm::group`]) over the nearest-neighbour graph among themselves. A group
 /// of several faces next to exactly one known person joins them; a group that is no one's and has [`pm::MIN_FACES`] faces from
 /// [`pm::MIN_PHOTOS`] photos becomes a new unnamed person; the rest wait. Returns `(people made, faces placed)`.
-async fn group_rest(db: &PgPool, owner: Uuid, rest: &[&Ungrouped]) -> Result<(usize, usize)> {
+async fn group_rest(db: &PgPool, owner: Uuid, rest: &[&Ungrouped], m: &Model) -> Result<(usize, usize)> {
     if rest.len() < 2 {
         return Ok((0, 0));
     }
+    let (model, hv, t) = (m.name, m.halfvec(), &m.thresholds);
     let index: HashMap<Uuid, usize> = rest.iter().enumerate().map(|(i, u)| (u.id, i)).collect();
     let mut photo_of: HashMap<Uuid, u32> = HashMap::new();
     let photos: Vec<u32> = rest
@@ -297,9 +306,9 @@ async fn group_rest(db: &PgPool, owner: Uuid, rest: &[&Ungrouped]) -> Result<(us
     let sql = format!(
         "SELECT u.id, n.id, n.sim FROM faces u
          CROSS JOIN LATERAL (
-             SELECT f.id, 1 - (f.embedding::halfvec(128) <=> u.embedding::halfvec(128)) AS sim FROM faces f
-             WHERE f.model = '{MODEL}' AND f.owner_id = $1 AND f.person_id IS NULL AND NOT f.not_face AND f.embedding IS NOT NULL
-             ORDER BY f.embedding::halfvec(128) <=> u.embedding::halfvec(128) LIMIT {}
+             SELECT f.id, 1 - (f.embedding::{hv} <=> u.embedding::{hv}) AS sim FROM faces f
+             WHERE f.model = '{model}' AND f.owner_id = $1 AND f.person_id IS NULL AND NOT f.not_face AND f.embedding IS NOT NULL
+             ORDER BY f.embedding::{hv} <=> u.embedding::{hv} LIMIT {}
          ) n
          WHERE u.id = ANY($2)",
         pm::NEIGHBOURS + 1
@@ -320,7 +329,7 @@ async fn group_rest(db: &PgPool, owner: Uuid, rest: &[&Ungrouped]) -> Result<(us
             let (Some(&i), Some(&j)) = (index.get(&a), index.get(&b)) else {
                 continue;
             };
-            if i < j && s as f32 >= pm::LINK {
+            if i < j && s as f32 >= t.link {
                 edges.push((s as f32, i as u32, j as u32));
             }
         }
@@ -333,8 +342,8 @@ async fn group_rest(db: &PgPool, owner: Uuid, rest: &[&Ungrouped]) -> Result<(us
             photo: *p,
         })
         .collect();
-    let groups = pm::group(&nodes, &mut edges, pm::MERGE);
-    let people = centres(db, owner, None).await?;
+    let groups = pm::group(&nodes, &mut edges, t.merge);
+    let people = centres(db, owner, None, m).await?;
     let rejected = rejections(db, &ids).await?;
     let (mut made, mut placed) = (0, 0);
     for g in groups.iter().filter(|g| g.len() >= 2) {
@@ -354,9 +363,9 @@ async fn group_rest(db: &PgPool, owner: Uuid, rest: &[&Ungrouped]) -> Result<(us
             .map(|(p, v)| (*p, pm::dot(&c, v)))
             .collect();
         let mut tx = db.begin().await?;
-        if let Some(person) = pm::choose_person(&near, &HashSet::new(), pm::JOIN, pm::ASSIGN_MARGIN) {
+        if let Some(person) = pm::choose_person(&near, &HashSet::new(), t.join, t.assign_margin) {
             placed += assign_guarded(&mut tx, owner, person, &faces).await? as usize;
-        } else if near.iter().any(|(_, s)| *s >= pm::JOIN) {
+        } else if near.iter().any(|(_, s)| *s >= t.join) {
             // Two people it could be: left to the owner (suggestions).
         } else if pm::big_enough(faces.len(), n_photos) {
             let person: Uuid = sqlx::query_scalar("INSERT INTO people (owner_id) VALUES ($1) RETURNING id")
@@ -379,14 +388,14 @@ async fn group_rest(db: &PgPool, owner: Uuid, rest: &[&Ungrouped]) -> Result<(us
 }
 
 /// Group one owner's faces (see the module comment). Safe to run again at any time, and to run twice at once.
-pub async fn run(db: &PgPool, owner: Uuid) -> Result<Report> {
+pub async fn run(db: &PgPool, owner: Uuid, m: &Model) -> Result<Report> {
     let mut report = Report::default();
-    let pool = load_ungrouped(db, owner).await?;
+    let pool = load_ungrouped(db, owner, m).await?;
     report.looked_at = pool.len();
-    let joined = assign_nearest(db, owner, &pool).await?;
+    let joined = assign_nearest(db, owner, &pool, m).await?;
     report.assigned = joined.len();
     let rest: Vec<&Ungrouped> = pool.iter().filter(|u| !joined.contains(&u.id)).collect();
-    let (made, placed) = group_rest(db, owner, &rest).await?;
+    let (made, placed) = group_rest(db, owner, &rest, m).await?;
     report.created = made;
     report.grouped = placed;
     report.left = rest.len().saturating_sub(placed);
@@ -424,23 +433,25 @@ pub struct Suggestion {
     pub similarity: f32,
 }
 
-/// The unassigned faces closest to the centre of `person`'s faces, at least [`pm::SUGGEST`] similar, not rejected from it, in live
+/// The unassigned faces closest to the centre of `person`'s faces, at least the model's `suggest` threshold similar, not rejected from it, in live
 /// photos (hidden ones only with `unlocked`), best first. Empty for a person without fingerprinted faces.
 pub async fn suggestions(
     db: &PgPool,
+    m: &Model,
     owner: Uuid,
     person: Uuid,
     unlocked: bool,
     limit: i64,
 ) -> Result<Vec<Suggestion>> {
-    let Some((_, centre)) = centres(db, owner, Some(person)).await?.pop() else {
+    let Some((_, centre)) = centres(db, owner, Some(person), m).await?.pop() else {
         return Ok(Vec::new());
     };
+    let (model, hv, t) = (m.name, m.halfvec(), &m.thresholds);
     let sql = format!(
         "WITH nn AS MATERIALIZED (
-             SELECT f.id, 1 - (f.embedding::halfvec(128) <=> $1::text::halfvec(128)) AS sim FROM faces f
-             WHERE f.model = '{MODEL}' AND f.owner_id = $2 AND f.person_id IS NULL AND NOT f.not_face AND f.embedding IS NOT NULL
-             ORDER BY f.embedding::halfvec(128) <=> $1::text::halfvec(128) LIMIT 300)
+             SELECT f.id, 1 - (f.embedding::{hv} <=> $1::text::{hv}) AS sim FROM faces f
+             WHERE f.model = '{model}' AND f.owner_id = $2 AND f.person_id IS NULL AND NOT f.not_face AND f.embedding IS NOT NULL
+             ORDER BY f.embedding::{hv} <=> $1::text::{hv} LIMIT 300)
          SELECT f.id, f.asset_id, f.box_x, f.box_y, f.box_w, f.box_h, nn.sim FROM nn
          JOIN faces f ON f.id = nn.id JOIN assets a ON a.id = f.asset_id
          WHERE nn.sim >= $3 AND a.deleted_at IS NULL AND a.purging_at IS NULL AND a.primary_id IS NULL AND (NOT a.hidden OR $4)
@@ -453,7 +464,7 @@ pub async fn suggestions(
     let rows: Vec<(Uuid, Uuid, f32, f32, f32, f32, f64)> = sqlx::query_as(&sql)
         .bind(pg_literal(&centre))
         .bind(owner)
-        .bind(f64::from(pm::SUGGEST))
+        .bind(f64::from(t.suggest))
         .bind(unlocked)
         .bind(person)
         .bind(limit)
@@ -478,28 +489,30 @@ pub async fn suggestions(
 /// suggestion are left out. Like [`suggestions`] it looks at the 300 nearest faces of each person.
 pub async fn pending_counts(
     db: &PgPool,
+    m: &Model,
     owner: Uuid,
     only: Option<Uuid>,
     unlocked: bool,
 ) -> Result<HashMap<Uuid, i64>> {
+    let (model, hv, dim, t) = (m.name, m.halfvec(), m.dim, &m.thresholds);
     let sql = format!(
         "WITH centres AS MATERIALIZED (
-             SELECT f.person_id, avg(f.embedding::vector(128)) AS c
+             SELECT f.person_id, avg(f.embedding::vector({dim})) AS c
              FROM faces f JOIN people p ON p.id = f.person_id
-             WHERE f.owner_id = $1 AND f.model = '{MODEL}' AND f.embedding IS NOT NULL
+             WHERE f.owner_id = $1 AND f.model = '{model}' AND f.embedding IS NOT NULL
                AND p.owner_id = $1 AND p.name IS NOT NULL AND NOT p.hidden AND ($4::uuid IS NULL OR p.id = $4)
                AND EXISTS (SELECT 1 FROM face_scans s WHERE s.asset_id = f.asset_id AND s.model = f.model)
              GROUP BY f.person_id)
          SELECT c.person_id, count(*) FROM centres c
          CROSS JOIN LATERAL (
              SELECT n.id, n.asset_id FROM (
-                 SELECT f.id, f.asset_id, 1 - (f.embedding::halfvec(128) <=> c.c::halfvec(128)) AS sim FROM faces f
-                 WHERE f.model = '{MODEL}' AND f.owner_id = $1 AND f.person_id IS NULL AND NOT f.not_face AND f.embedding IS NOT NULL
-                 ORDER BY f.embedding::halfvec(128) <=> c.c::halfvec(128) LIMIT 300) n
+                 SELECT f.id, f.asset_id, 1 - (f.embedding::{hv} <=> c.c::{hv}) AS sim FROM faces f
+                 WHERE f.model = '{model}' AND f.owner_id = $1 AND f.person_id IS NULL AND NOT f.not_face AND f.embedding IS NOT NULL
+                 ORDER BY f.embedding::{hv} <=> c.c::{hv} LIMIT 300) n
              WHERE n.sim >= $2) nn
          JOIN assets a ON a.id = nn.asset_id
          WHERE a.deleted_at IS NULL AND a.purging_at IS NULL AND a.primary_id IS NULL AND (NOT a.hidden OR $3)
-           AND EXISTS (SELECT 1 FROM face_scans s WHERE s.asset_id = nn.asset_id AND s.model = '{MODEL}')
+           AND EXISTS (SELECT 1 FROM face_scans s WHERE s.asset_id = nn.asset_id AND s.model = '{model}')
            AND NOT EXISTS (SELECT 1 FROM face_rejections r WHERE r.face_id = nn.id AND r.person_id = c.person_id)
          GROUP BY c.person_id"
     );
@@ -507,7 +520,7 @@ pub async fn pending_counts(
     tune_index(&mut tx).await?;
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(&sql)
         .bind(owner)
-        .bind(f64::from(pm::SUGGEST))
+        .bind(f64::from(t.suggest))
         .bind(unlocked)
         .bind(only)
         .persistent(false)

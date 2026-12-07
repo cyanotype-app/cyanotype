@@ -1575,6 +1575,7 @@ mod tests {
             text: std::sync::Arc::new(crate::testutil::FakeText::default()),
             search: crate::testutil::default_search(),
             faces_enabled: false,
+            faces_model: &cyanotype_core::faces::SFACE,
             pets_enabled: false,
         });
 
@@ -1735,6 +1736,7 @@ mod tests {
             text: std::sync::Arc::new(crate::testutil::FakeText::default()),
             search: crate::testutil::default_search(),
             faces_enabled: false,
+            faces_model: &cyanotype_core::faces::SFACE,
             pets_enabled: false,
         });
         let url = |n: i32| proxy_part_url(upload_id, n);
@@ -1991,6 +1993,7 @@ mod tests {
             text: std::sync::Arc::new(crate::testutil::FakeText::default()),
             search: crate::testutil::default_search(),
             faces_enabled: false,
+            faces_model: &cyanotype_core::faces::SFACE,
             pets_enabled: false,
         });
 

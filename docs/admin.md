@@ -272,6 +272,18 @@ Datadog:
 - **Version**: the label the services run under (`DD_VERSION`, which production sets to the image tag, `sha-<commit>`) for the
   assets service and each worker.
 - **Storage integrity**: the report of the nightly check below.
+- **Face recognition** (`faces` in the same response; read only, nothing here changes a setting): whether People is on, the active recognizer (its plain
+  name, `FACES_RECOGNIZER` value, database model id, fingerprint size, licence and the memory it takes in the worker), whether its weights are in place on
+  the worker, how far the library has been scanned by that model (the same counts as `/assets/processing`, for everyone's photos, with a bar), the settings
+  in effect (`FACES_ENABLED`, `FACES_RECOGNIZER`, `FACES_ACCEPT_INSIGHTFACE_LICENSE` as this service reads them; `WORKER_FACES_THREADS` and the
+  worker's memory limit as the worker reports them: the limit is read from its cgroup, and left out when there is none), and **the worker's last trouble getting the
+  model** (a failed download of an opt-in recognizer, with its time: the worker adds a `faces` part to its once-a-minute `worker:<host>` row, and clears the error when
+  the model loads). A warning shows when the worker and this service disagree about the recognizer (they were not recreated together). The response holds no
+  keys, paths or people. While SFace is active (and People is on) the card also **suggests a more accurate model**: why, the InsightFace licence notice (non-commercial
+  research use only, with its link), the lines to put in `.env.prod` as copyable blocks (`FACES_RECOGNIZER=arcface-r50`, `FACES_ACCEPT_INSIGHTFACE_LICENSE=1`,
+  `WORKER_MEM_LIMIT=1536m`; or the lighter `arcface-mbf`, which needs no memory change), the command that recreates the services (`dc up -d assets worker`) and what
+  follows (download on first use, a background rescan, names and answers kept). With MobileFaceNet active there is one line about ResNet-50; with ResNet-50
+  nothing. With People off it says so and points to `docs/faces.md`. The recognizer is chosen in the env file only (`docs/faces.md`, "Better recognizers, opt in").
 
 ## Storage integrity
 

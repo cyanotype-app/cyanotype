@@ -3,11 +3,14 @@
 //! suggestions and the cascades. The arithmetic itself is unit-tested in `people_math`.
 use cyanotype_core::{
     db,
-    faces::{self, DIM, MODEL, NewFace, VERSION},
+    faces::{self, Model, NewFace, VERSION},
     jobs, people,
 };
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use uuid::Uuid;
+
+const DIM: usize = faces::SFACE.dim;
+const MODEL: &str = faces::SFACE.name;
 
 struct TestDb {
     pool: PgPool,
@@ -76,14 +79,18 @@ fn unit(mut v: Vec<f32>) -> Vec<f32> {
 
 /// A made-up "person": a random direction. Different seeds are nearly orthogonal in 128 dimensions.
 fn identity(seed: u64) -> Vec<f32> {
+    identity_in(seed, DIM)
+}
+
+fn identity_in(seed: u64, dim: usize) -> Vec<f32> {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    unit((0..DIM).map(|_| r.next()).collect())
+    unit((0..dim).map(|_| r.next()).collect())
 }
 
 /// A photo of `who`: the direction plus some noise (two such faces are about 0.85 alike, a stranger's about 0).
 fn shot(who: &[f32], seed: u64) -> Vec<f32> {
     let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
-    let noise = unit((0..DIM).map(|_| r.next()).collect());
+    let noise = unit((0..who.len()).map(|_| r.next()).collect());
     unit(who.iter().zip(&noise).map(|(a, n)| a + 0.4 * n).collect())
 }
 
@@ -310,6 +317,284 @@ async fn forgetting_after_an_edit_keeps_only_what_the_owner_decided_and_a_scan_w
     t.teardown().await;
 }
 
+// ---- switching the recognizer -------------------------------------------------------------------------------------------------
+
+/// What the owner sees of one face: where it is in its photo, whom it is in and who decided, whether it is marked not a face, whom it is
+/// rejected from and whether it is somebody's chosen cover. Faces are told apart by `(photo, idx)`, not by id: a rescan makes new rows.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    photo: Uuid,
+    idx: i16,
+    person: Option<Uuid>,
+    by: String,
+    not_face: bool,
+    rejected: Vec<Uuid>,
+    cover: bool,
+}
+
+/// The owner's view of every face, from the rows the assets service reads: those of the model that scanned the photo last, the
+/// `current` one once it has (`of_photo`), and the people's counts as the People page counts them (a face with a scan of its model).
+async fn seen(pool: &PgPool, current: &Model) -> (Vec<Seen>, Vec<(Uuid, i64)>) {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(Uuid, i16, Option<Uuid>, String, bool, bool, Uuid)> = sqlx::query_as(
+        "SELECT f.asset_id, f.idx, f.person_id, f.assigned_by, f.not_face,
+                EXISTS (SELECT 1 FROM people p WHERE p.cover_face_id = f.id), f.id
+         FROM faces f
+         WHERE f.model = (SELECT s.model FROM face_scans s WHERE s.asset_id = f.asset_id ORDER BY (s.model = $1) DESC, s.scanned_at DESC LIMIT 1)
+         ORDER BY f.asset_id, f.idx",
+    )
+    .bind(current.name)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut faces = Vec::new();
+    for (photo, idx, person, by, not_face, cover, id) in rows {
+        let rejected =
+            sqlx::query_scalar("SELECT person_id FROM face_rejections WHERE face_id = $1 ORDER BY person_id")
+                .bind(id)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        faces.push(Seen {
+            photo,
+            idx,
+            person,
+            by,
+            not_face,
+            rejected,
+            cover,
+        });
+    }
+    let counts = sqlx::query_as(
+        "SELECT person_id, count(*) FROM faces f WHERE person_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM face_scans s WHERE s.asset_id = f.asset_id AND s.model = f.model)
+         GROUP BY person_id ORDER BY person_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (faces, counts)
+}
+
+/// A photo of the library: who is in it, and the poster behind them that the detector also finds (a second face of nobody).
+struct Photo {
+    id: Uuid,
+    who: u64,
+    poster: bool,
+    seed: u64,
+}
+
+/// The same people look different to each model, in its own number of dimensions: the same identities and shots, each in its model's space.
+async fn scan(pool: &PgPool, m: &Model, p: &Photo) {
+    let mut found = vec![nf(
+        [0.10, 0.10, 0.2, 0.2],
+        Some(shot(&identity_in(100 + p.who, m.dim), p.seed)),
+    )];
+    if p.poster {
+        found.push(nf([0.60, 0.10, 0.2, 0.2], Some(shot(&identity_in(999, m.dim), 5))));
+    }
+    assert!(faces::store(pool, p.id, m.name, VERSION, &found).await.unwrap());
+}
+
+async fn face_in(pool: &PgPool, asset: Uuid, m: &Model, idx: i16) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM faces WHERE asset_id = $1 AND model = $2 AND idx = $3")
+        .bind(asset)
+        .bind(m.name)
+        .bind(idx)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// What the sweep does for a model: everything it has not scanned is queued; scan it all (or `only` the first photos), and when
+/// nothing is missing any more, drop the rows of the other models.
+async fn sweep(pool: &PgPool, m: &Model, photos: &[Photo], only: usize, baseline: &(Vec<Seen>, Vec<(Uuid, i64)>)) {
+    let missing = faces::missing_count(pool, m.name, VERSION).await.unwrap();
+    faces::enqueue_missing(pool, m.name, VERSION).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs j WHERE j.kind = 'faces' AND j.state = 'queued'
+               AND NOT EXISTS (SELECT 1 FROM face_scans s WHERE s.asset_id = j.asset_id AND s.model = $1)",
+        )
+        .bind(m.name)
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        missing,
+        "a job for every photo this model has not scanned"
+    );
+    let mut done = 0;
+    for p in photos {
+        let has: i64 = sqlx::query_scalar("SELECT count(*) FROM face_scans WHERE asset_id = $1 AND model = $2")
+            .bind(p.id)
+            .bind(m.name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        if has > 0 {
+            continue;
+        }
+        if done == only {
+            break;
+        }
+        scan(pool, m, p).await;
+        sqlx::query("UPDATE jobs SET state = 'done', finished_at = now() WHERE kind = 'faces' AND asset_id = $1")
+            .bind(p.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        done += 1;
+        // Whatever has been scanned so far, the owner sees the same library, and the People page counts the same.
+        assert_eq!(&seen(pool, m).await, baseline, "after {done} photos of {}", m.setting);
+    }
+    if faces::missing_count(pool, m.name, VERSION).await.unwrap() == 0 {
+        faces::prune_superseded(pool, m.name, VERSION).await.unwrap();
+        assert_eq!(&seen(pool, m).await, baseline, "after pruning, {}", m.setting);
+    }
+}
+
+#[tokio::test]
+async fn switching_the_recognizer_keeps_every_decision_and_switching_back_half_way_loses_none() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let (sf, mbf, r50) = (&faces::SFACE, &faces::ARCFACE_MBF, &faces::ARCFACE_R50);
+    assert_eq!((sf.dim, mbf.dim, r50.dim), (128, 512, 512));
+    // Five photos of Alpha and four of Bravo; a poster behind Alpha in the first and behind Bravo in the sixth.
+    let mut photos = Vec::new();
+    for i in 0..9u64 {
+        photos.push(Photo {
+            id: asset(&t.pool, owner).await,
+            who: u64::from(i >= 5),
+            poster: i == 0 || i == 5,
+            seed: 40 + i,
+        });
+    }
+    for p in &photos {
+        scan(&t.pool, sf, p).await;
+    }
+    let r = people::run(&t.pool, owner, sf).await.unwrap();
+    assert_eq!((r.created, r.grouped), (2, 9), "{r:?}");
+
+    // The owner works: names one person, moves a face into a person of their own making, says "not them" about a face, picks a cover, and
+    // marks a poster as not a face.
+    let (p_alpha, p_bravo) = (
+        who(&t.pool, face_in(&t.pool, photos[0].id, sf, 0).await)
+            .await
+            .0
+            .unwrap(),
+        who(&t.pool, face_in(&t.pool, photos[5].id, sf, 0).await)
+            .await
+            .0
+            .unwrap(),
+    );
+    assert_ne!(p_alpha, p_bravo);
+    sqlx::query("UPDATE people SET name = 'Person A' WHERE id = $1")
+        .bind(p_alpha)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let p_cy = person(&t.pool, owner, Some("Person C")).await;
+    put(&t.pool, face_in(&t.pool, photos[8].id, sf, 0).await, p_cy, "user").await;
+    reject(&t.pool, face_in(&t.pool, photos[1].id, sf, 0).await, p_bravo).await;
+    sqlx::query("UPDATE people SET cover_face_id = $2 WHERE id = $1")
+        .bind(p_alpha)
+        .bind(face_in(&t.pool, photos[2].id, sf, 0).await)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE faces SET not_face = true WHERE id = $1")
+        .bind(face_in(&t.pool, photos[0].id, sf, 1).await)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let baseline = seen(&t.pool, sf).await;
+    assert_eq!(baseline.0.len(), 11);
+    assert_eq!(baseline.1.len(), 3, "{:?}", baseline.1);
+    assert!(baseline.0.iter().any(|f| f.by == "user" && f.person == Some(p_cy)));
+    assert!(baseline.0.iter().any(|f| f.not_face));
+    assert!(baseline.0.iter().any(|f| f.cover));
+    assert!(baseline.0.iter().any(|f| !f.rejected.is_empty()));
+
+    // A switch that is taken back before the library is covered: MobileFaceNet scans four photos (the decisions move to its rows), then the
+    // owner sets SFace again. SFace still has its rows and scan records of the other five, and must scan the four again, taking the
+    // decisions back from the MobileFaceNet rows (and not from its own stale rows of the same photos, which have none).
+    sweep(&t.pool, mbf, &photos, 4, &baseline).await;
+    assert_eq!(faces::missing_count(&t.pool, sf.name, VERSION).await.unwrap(), 4);
+    sweep(&t.pool, sf, &photos, 99, &baseline).await;
+    assert_eq!(
+        count(
+            &t.pool,
+            "SELECT count(*) FROM faces WHERE model <> 'yunet2026may-sface2021dec'"
+        )
+        .await,
+        0
+    );
+
+    // SFace to MobileFaceNet: the sweep queues every photo, and as they are scanned, one by one, the owner sees the same people, names,
+    // decisions and covers all the way through (`sweep` checks after each photo), also while the grouping run goes on in the middle of it.
+    sweep(&t.pool, mbf, &photos, 5, &baseline).await;
+    let r = people::run(&t.pool, owner, mbf).await.unwrap();
+    assert_eq!((r.assigned, r.created), (0, 0), "{r:?}");
+    assert_eq!(seen(&t.pool, mbf).await, baseline);
+    sweep(&t.pool, mbf, &photos, 99, &baseline).await;
+    assert_eq!(
+        count(
+            &t.pool,
+            "SELECT count(*) FROM faces WHERE model <> 'yunet2026may-arcface-mbf-w600k'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &t.pool,
+            "SELECT count(*) FROM face_scans WHERE model <> 'yunet2026may-arcface-mbf-w600k'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(&t.pool, "SELECT count(*) FROM people").await,
+        3,
+        "nobody was added or lost"
+    );
+    let r = people::run(&t.pool, owner, mbf).await.unwrap();
+    assert_eq!((r.assigned, r.created), (0, 0), "{r:?}");
+    assert_eq!(seen(&t.pool, mbf).await, baseline);
+    // The new model's index is the one its queries use.
+    assert_eq!(
+        count(
+            &t.pool,
+            "SELECT count(*) FROM faces WHERE model = 'yunet2026may-arcface-mbf-w600k' AND vector_dims(embedding) = 512"
+        )
+        .await,
+        11
+    );
+
+    // The owner changes their mind half way: ResNet-50 is scanned for four photos, then they go back to SFace. The four have their
+    // decisions in ResNet rows and a stale, decision-less SFace row from before; the sweep must scan them again, and the decisions must come back.
+    sweep(&t.pool, r50, &photos, 4, &baseline).await;
+    assert_eq!(
+        faces::missing_count(&t.pool, sf.name, VERSION).await.unwrap(),
+        9,
+        "nothing is scanned by SFace after the first switch"
+    );
+    sweep(&t.pool, sf, &photos, 99, &baseline).await;
+    assert_eq!(
+        count(
+            &t.pool,
+            "SELECT count(*) FROM faces WHERE model <> 'yunet2026may-sface2021dec'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM people").await, 3);
+    let r = people::run(&t.pool, owner, sf).await.unwrap();
+    assert_eq!((r.assigned, r.created), (0, 0), "{r:?}");
+    assert_eq!(seen(&t.pool, sf).await, baseline, "back where it started");
+    t.teardown().await;
+}
+
 // ---- grouping ---------------------------------------------------------------------------------------------------------------
 
 /// `n` photos of `who` for `owner`, returning the faces.
@@ -337,7 +622,7 @@ async fn unassigned_faces_become_people_only_when_there_are_enough_of_them() {
     };
     let lone = photo_with(&t.pool, owner, identity(13)).await.1;
 
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     assert_eq!((r.assigned, r.created, r.grouped), (0, 2, 7));
     let group_of = |f: Uuid| {
         let pool = t.pool.clone();
@@ -363,7 +648,7 @@ async fn unassigned_faces_become_people_only_when_there_are_enough_of_them() {
 
     // A third photo of the third person makes three: the next run groups them. Nothing else moves.
     let c3 = photo_with(&t.pool, owner, shot(&cy, 999)).await.1;
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     assert_eq!((r.assigned, r.created), (0, 1));
     let pc = who(&t.pool, c3).await.0;
     assert!(pc.is_some());
@@ -372,7 +657,7 @@ async fn unassigned_faces_become_people_only_when_there_are_enough_of_them() {
     }
     assert_eq!(who(&t.pool, a[0]).await.0, pa.0);
     // Running again changes nothing.
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     assert_eq!((r.assigned, r.created, r.grouped), (0, 0, 0));
     t.teardown().await;
 }
@@ -403,7 +688,7 @@ async fn a_new_face_joins_the_person_it_looks_like_unless_it_was_rejected_from_t
     .await
     .1;
 
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     assert_eq!(r.assigned, 1);
     assert_eq!(who(&t.pool, new_ann).await, (Some(pa), "auto".to_string()));
     assert_eq!(
@@ -431,7 +716,7 @@ async fn decisions_of_the_owner_win_and_other_owners_are_invisible() {
     for f in &theirs[..3] {
         put(&t.pool, *f, their_person, "auto").await;
     }
-    let r = people::run(&t.pool, me).await.unwrap();
+    let r = people::run(&t.pool, me, &faces::SFACE).await.unwrap();
     // The two other faces of mine are the same look as the user's choice, so they join it, one by one; the user's face stays.
     assert_eq!(r.assigned, 2);
     assert_eq!(who(&t.pool, mine[0]).await, (Some(wrong_person), "user".to_string()));
@@ -444,12 +729,12 @@ async fn decisions_of_the_owner_win_and_other_owners_are_invisible() {
         "another owner's face was not touched by my run"
     );
     // The other owner's run assigns their last face to their person, not mine.
-    people::run(&t.pool, other).await.unwrap();
+    people::run(&t.pool, other, &faces::SFACE).await.unwrap();
     assert_eq!(who(&t.pool, theirs[3]).await.0, Some(their_person));
     // An unnamed person that lost every face goes at the next run, a named one stays.
     let ghost = person(&t.pool, me, None).await;
     let named = person(&t.pool, me, Some("Person G")).await;
-    people::run(&t.pool, me).await.unwrap();
+    people::run(&t.pool, me, &faces::SFACE).await.unwrap();
     let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM people WHERE owner_id = $1")
         .bind(me)
         .fetch_all(&t.pool)
@@ -474,7 +759,7 @@ async fn faces_of_one_photo_are_never_grouped_as_one_person() {
         )
         .await;
     }
-    people::run(&t.pool, owner).await.unwrap();
+    people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     // Each photo's two faces end up in different groups, or in none; never together.
     let together = count(
         &t.pool,
@@ -504,7 +789,7 @@ async fn a_group_next_to_one_known_person_joins_them_instead_of_making_a_duplica
     for s in 1..=3 {
         tilted.push(photo_with(&t.pool, owner, angled(s)).await.1);
     }
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     // However they got there, they are Person H's, and no second person was made for the same look.
     assert_eq!((r.created, r.assigned + r.grouped), (0, 3));
     for f in &tilted {
@@ -600,13 +885,17 @@ async fn suggestions_are_the_unassigned_faces_near_a_person_never_the_ones_rejec
     photo_with(&t.pool, owner, identity(71)).await;
     photo_with(&t.pool, other, shot(&alpha, 804)).await;
 
-    let s = people::suggestions(&t.pool, owner, p, false, 10).await.unwrap();
+    let s = people::suggestions(&t.pool, &faces::SFACE, owner, p, false, 10)
+        .await
+        .unwrap();
     assert_eq!(
         s.iter().map(|s| (s.face_id, s.asset_id)).collect::<Vec<_>>(),
         vec![(near, near_a)]
     );
     assert!(s[0].similarity > 0.6 && s[0].bbox == B1);
-    let unlocked = people::suggestions(&t.pool, owner, p, true, 10).await.unwrap();
+    let unlocked = people::suggestions(&t.pool, &faces::SFACE, owner, p, true, 10)
+        .await
+        .unwrap();
     assert_eq!(
         unlocked.len(),
         2,
@@ -615,7 +904,7 @@ async fn suggestions_are_the_unassigned_faces_near_a_person_never_the_ones_rejec
     // A person without faces suggests nothing.
     let empty = person(&t.pool, owner, None).await;
     assert!(
-        people::suggestions(&t.pool, owner, empty, true, 10)
+        people::suggestions(&t.pool, &faces::SFACE, owner, empty, true, 10)
             .await
             .unwrap()
             .is_empty()
@@ -643,7 +932,7 @@ async fn a_detection_marked_not_a_face_is_never_grouped_joined_or_suggested() {
     let b = photos_of(&t.pool, owner, &bravo, 3, 2).await;
     not_a_face(&t.pool, b[0]).await;
 
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     assert_eq!((r.looked_at, r.created, r.grouped), (5, 1, 3));
     assert_eq!(who(&t.pool, a[0]).await.0, None);
     let pa = who(&t.pool, a[1]).await.0;
@@ -664,7 +953,7 @@ async fn a_detection_marked_not_a_face_is_never_grouped_joined_or_suggested() {
     let (_, marked) = photo_with(&t.pool, owner, shot(&alpha, 701)).await;
     not_a_face(&t.pool, marked).await;
     let (_, open) = photo_with(&t.pool, owner, shot(&alpha, 702)).await;
-    let suggested = people::suggestions(&t.pool, owner, pa.unwrap(), false, 10)
+    let suggested = people::suggestions(&t.pool, &faces::SFACE, owner, pa.unwrap(), false, 10)
         .await
         .unwrap();
     let mut got: Vec<Uuid> = suggested.iter().map(|s| s.face_id).collect();
@@ -677,7 +966,7 @@ async fn a_detection_marked_not_a_face_is_never_grouped_joined_or_suggested() {
             .iter()
             .all(|s| s.face_id != marked && s.face_id != a[0] && s.face_id != b[0])
     );
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     assert_eq!(r.assigned, 2);
     assert_eq!(who(&t.pool, joined).await.0, pa);
     assert_eq!(who(&t.pool, open).await.0, pa);
@@ -777,8 +1066,8 @@ async fn another_owners_faces_are_never_touched_by_a_mark_and_only_real_people_a
     let mine = photos_of(&t.pool, owner, &alpha, 3, 1).await;
     let theirs = photos_of(&t.pool, other, &alpha, 3, 2).await;
     not_a_face(&t.pool, mine[0]).await;
-    people::run(&t.pool, owner).await.unwrap();
-    people::run(&t.pool, other).await.unwrap();
+    people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    people::run(&t.pool, other, &faces::SFACE).await.unwrap();
     // Mine: two real faces, no person. Theirs: three, one person.
     assert_eq!(count(&t.pool, "SELECT count(*) FROM people").await, 1);
     assert!(who(&t.pool, theirs[0]).await.0.is_some());
@@ -791,20 +1080,24 @@ async fn the_nearest_neighbour_queries_use_the_models_index() {
     let Some(t) = TestDb::new().await else { return };
     let owner = user(&t.pool).await;
     photo_with(&t.pool, owner, shot(&identity(80), 1)).await;
-    let mut tx = t.pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL enable_seqscan = off")
-        .execute(&mut *tx)
+    // Each model's queries are built from its descriptor: its model id and its dimension, so the planner finds its partial index.
+    for m in faces::MODELS {
+        let mut tx = t.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (model, hv) = (m.name, m.halfvec());
+        let plan: Vec<String> = sqlx::query_scalar(&format!(
+            "EXPLAIN SELECT f.id FROM faces f WHERE f.model = '{model}'
+             ORDER BY f.embedding::{hv} <=> $1::text::{hv} LIMIT 5"
+        ))
+        .bind(cyanotype_core::embeddings::pg_literal(&identity_in(80, m.dim)))
+        .fetch_all(&mut *tx)
         .await
         .unwrap();
-    let plan: Vec<String> = sqlx::query_scalar(&format!(
-        "EXPLAIN SELECT f.id FROM faces f WHERE f.model = '{MODEL}'
-         ORDER BY f.embedding::halfvec(128) <=> $1::text::halfvec(128) LIMIT 5"
-    ))
-    .bind(cyanotype_core::embeddings::pg_literal(&identity(80)))
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
-    assert!(plan.iter().any(|l| l.contains(faces::INDEX_NAME)), "{plan:#?}");
+        assert!(plan.iter().any(|l| l.contains(m.index_name)), "{model}: {plan:#?}");
+    }
     t.teardown().await;
 }
 
@@ -977,7 +1270,7 @@ async fn big_library() {
         started.elapsed()
     );
     let first = std::time::Instant::now();
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     println!("first run (nobody known): {:?} -> {r:?}", first.elapsed());
     let people_n = count(&t.pool, "SELECT count(*) FROM people").await;
     println!("{people_n} people for {} identities", ids.len());
@@ -992,7 +1285,7 @@ async fn big_library() {
         .await;
     }
     let second = std::time::Instant::now();
-    let r = people::run(&t.pool, owner).await.unwrap();
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
     println!(
         "second run ({} new faces, {people_n} people): {:?} -> {r:?}",
         n / 20,

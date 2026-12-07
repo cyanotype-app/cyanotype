@@ -1,6 +1,6 @@
 # Faces in photos
 
-The worker can find the faces in every photo and keep a fingerprint (an *embedding*, 128 numbers) of each, and group the fingerprints into
+The worker can find the faces in every photo and keep a fingerprint (an *embedding*, 128 numbers; 512 with the opt-in recognizers) of each, and group the fingerprints into
 people that the owner names and corrects: a People page, a page for each person, the people in a photo's Info panel, "Is this X?" suggestions and
 "Not this person" and "Not a face". It finds groups to propose; it never claims to know who anyone is.
 
@@ -15,6 +15,7 @@ is stored, the People routes of the API answer `404` as if they did not exist an
 - [People in search, albums and bulk actions](#people-in-search-albums-and-bulk-actions)
 - [Privacy](#privacy)
 - [Models, licences and provenance](#models-licences-and-provenance)
+- [Better recognizers, opt in](#better-recognizers-opt-in)
 - [Bake-off](#bake-off)
 - [Settings](#settings)
 - [Cost: time and memory](#cost-time-and-memory)
@@ -30,11 +31,11 @@ is stored, the People routes of the API answer `404` as if they did not exist an
    foreground job is runnable, and it shares the embed loop's one-at-a-time permit, so the search model, the text model and the face models never
    work at the same moment. The models load on the first job and are dropped after five quiet minutes, like the others.
 3. It reads the photo's **preview** (`preview.webp`, at most 1440 px on the long edge), never the original, so there is no large decode
-   and nothing to refuse for memory. While it runs it holds 96 MB of the worker's byte budget (`WORKER_MEMORY_BUDGET_MB`).
+   and nothing to refuse for memory. While it runs it holds 96 MB of the worker's byte budget (`WORKER_MEMORY_BUDGET_MB`; 296 MB with the opt-in ResNet-50, see "Cost: time and memory").
 4. YuNet finds the faces and five landmarks each (eyes, nose, mouth corners). Each face that is at least 32 px (shorter side of its box,
    in the preview) is aligned to the 112 x 112 ArcFace template (a similarity transform of its landmarks; code and unit tests in
-   `crates/cyanotype-faces/src/align.rs`) and SFace turns the crop into a unit-length 128-dimension fingerprint. Smaller faces are stored
-   without one (a guess at 20 px would only join strangers).
+   `crates/cyanotype-faces/src/align.rs`) and the recognizer (SFace unless `FACES_RECOGNIZER` says otherwise) turns the crop into a unit-length
+   fingerprint (128 dimensions; 512 for the opt-in ArcFace networks). Smaller faces are stored without one (a guess at 20 px would only join strangers).
 5. The result replaces the photo's rows for this model in one transaction (`faces`) and records that the photo was scanned, also when it has no
    faces (`face_scans`), so running the job again never duplicates a face. What the owner decided about the photo's earlier faces (their person,
    rejections, a chosen cover) is carried over to the new ones, see below.
@@ -82,14 +83,49 @@ is not overwritten. Faces without a fingerprint (under 32 px) are never grouped.
 
 ### A new scan keeps the decisions
 
-`faces::store` matches each new face of a photo to one of its earlier faces (one to one, strongest first): first by fingerprint (cosine at least 0.363, the
-same-person threshold, only when both come from the same model: a rotate, a crop or a new version of the model), then by box overlap (IoU at least 0.5: a face
-without a fingerprint, or another model). The new face takes over the person and who decided, the rejections and being a cover. After a rotate or crop
+`faces::store` matches each new face of a photo to one of its earlier faces (one to one, strongest first): first by fingerprint (cosine at least the model's same-face threshold, 0.363 for SFace, see the table below, only when both come from the same model: a rotate, a crop or a
+new version of the model), then by box overlap (IoU at least 0.5: a face without a fingerprint, or another model: a recognizer switch, see "Better recognizers, opt in").
+Only faces somebody decided about take part (a person, a rejection, a cover, "Not a face"), so an undecided row of the same model never takes a new face from the row that holds the decision. The new face takes over the person and who decided, the rejections and being a cover. After a rotate or crop
 the photo's scan is forgotten, and the faces the owner decided about wait, unread (every reader asks for a photo with a scan), until the new scan finds
-them again. A face marked "Not a face" (below) is carried over the same way. Faces of another model keep their rows until the sweep prunes them, but give up what moved on, so a person is counted once. Tests:
+them again. A face marked "Not a face" (below) is carried over the same way. Faces of another model keep their rows until the sweep prunes them, but give up what moved on, so a person is counted once, and their scan record of the photo goes (nothing reads their rows any more, and
+a switch back before the library is covered scans the photo again instead of finding a record and pruning the rows that hold the decisions). Tests:
 `crates/cyanotype-core/tests/people.rs` and the faces job test in `apps/worker/src/faces.rs`.
 
 ### How the thresholds were chosen
+
+The numbers in this section and in the list above are **SFace's**. A cosine means something different to every recognizer, so each model carries its own set
+(`cyanotype_core::people_math::Thresholds`, held by `cyanotype_core::faces::Model`; the grouping run, the suggestions and the carrying over of decisions read the active model's):
+
+| | SFace (measured) | ArcFace MobileFaceNet (**provisional**) | ArcFace ResNet-50 (**provisional**) |
+| --- | --- | --- | --- |
+| same face in the same photo (carrying decisions over) | 0.363 | 0.27 | 0.25 |
+| suggest ("Is this X?") | 0.45 | 0.36 | 0.42 |
+| merge (centres of two groups) | 0.50 | 0.41 | 0.43 |
+| link (edges of the grouping graph) | 0.55 | 0.46 | 0.45 |
+| join (a group joins a person) | 0.55 | 0.46 | 0.45 |
+| assign (a face joins a person) | 0.60 | 0.52 | 0.50 |
+| assign margin over the next person | 0.08 | 0.07 | 0.06 |
+
+**A check on one real library** (2026-12, a family library: 1,718 fingerprinted faces in 1,384 photos, 8 named people, 101 faces placed by the owner and 35 refused
+suggestions; the same faces and alignment fingerprinted by each recognizer). It is one library, and most of its labels were made by SFace, which favours SFace in the pair
+measures and counts against it in the owner's-answers one:
+
+| | SFace | ArcFace MobileFaceNet | ArcFace ResNet-50 |
+| --- | --- | --- | --- |
+| same-person pairs kept while 0.1 % of pairs of different named people match | 39.9 % | 64.8 % | 90.9 % |
+| same-person pairs kept while 1 % of pairs of two faces in one photo match | 48.3 % | 65.7 % | 88.8 % |
+| the owner's yes and no told apart (AUC, face against the person's centre) | 0.67 | 0.89 | 0.91 |
+| of 97 faces the owner placed by hand, would join on their own | 55 | 64 | 88 |
+
+Relatives are far more alike than the strangers of the public set: with SFace, 749 pairs of faces of different named people scored 0.45 or more (none on the public set), which is
+where its refused suggestions sat (28 of 35 between 0.45 and 0.60). ResNet-50's `suggest` was raised from 0.35 to **0.42** on these answers (0.35 would have suggested 29 % of the
+refused faces again; 0.42 keeps 84 % of the accepted ones and drops 86 % of the refused); MobileFaceNet's 0.36 was already its best cut (81 % and 91 %). ResNet-50's `merge` moved from 0.40 to
+0.43 with it, because what is done unasked must ask for more than what is suggested; that library leaves room for it (the centres of two different named people were at most 0.31 alike,
+those of two small halves of one person at least 0.76). The other values are unchanged and still provisional.
+
+The ArcFace values are **provisional**. They come from a calibration on this public set (the cosine that gives the same stranger-match risk as SFace's value, then moved toward 0.5, the
+figure Immich runs ArcFace at, for safety). The set is small (22 people, one face per photo) and is not a library, so they should be **re-calibrated on a real, labelled library** before anyone relies on them; until then
+they lean to splitting a person rather than joining two. `people_math` has a test that every set keeps the orderings the grouping rules assume (suggest < merge <= link <= join <= assign, assign above the same-face value).
 
 `cargo test --release -p cyanotype-faces --test bakeoff clustering -- --ignored --nocapture` (the evaluation set above, the largest face of each of 130 photos
 of 22 people; setup as for the bake-off). The set is small and every face is in its own photo, so it measures how far apart fingerprints are, not
@@ -268,9 +304,10 @@ has too. The parser's one extra query per text search reads the owner's named pe
 
 - **Off by default** (`FACES_ENABLED`, in `.env.prod`). Switch it on deliberately.
 - **Data stays in your database.** `faces` and `face_scans` (migration 0029): box and landmarks as fractions of the preview, a score, the fingerprint
-  (`halfvec(128)`); `people`, `face_rejections` and `people_runs` (migration 0030); `faces.not_face` (migration 0031). **A name you give a person is personal data too**, about the person and
+  (`halfvec(128)`, or `halfvec(512)` with an opt-in recognizer, migration 0039); `people`, `face_rejections` and `people_runs` (migration 0030); `faces.not_face` (migration 0031). **A name you give a person is personal data too**, about the person and
   about you: it is stored in `people.name`, shown only in your own session, and never written to the bucket, the audit trail or a log. No model is called
-  over the network: the models are baked into the worker image and run in the worker process.
+  over the network: the models run in the worker process (SFace and YuNet are baked into the worker image; the opt-in recognizers are downloaded **once**, see "Better recognizers, opt in": that request carries no
+  photo, face or name, and nothing else leaves the machine).
 - **Deleted with the photo.** A permanent delete (`apps/assets/src/purge.rs`) removes the photo's face rows in the same transaction as
   the photo; the foreign keys cascade from `assets` and from `users` too, so deleting an account removes its faces.
   A rotate or crop forgets the photo's scan and the faces nobody decided about (their positions are wrong for the new picture) and scans it again; faces you put in a person wait for the new scan to hand them over. A person you named stays when its photos are purged; an unnamed one left without a face goes.
@@ -305,6 +342,8 @@ files at the pinned commit.
 Both are pinned by exact URL and sha256 in `models/faces.lock`, fetched by `scripts/fetch-models.sh`, verified, and installed with their licence texts
 (`LICENSE-yunet.txt`, `LICENSE-sface.txt`) in the worker image under `/opt/cyanotype/models/faces/`, as both licences require. Both are older than 14 days.
 
+The two **opt-in** recognizers are not in that table because they are not in the repository, the images or the lock file: see "Better recognizers, opt in".
+
 **A caveat the licence files cannot settle.** The licences cover the weights and files in those directories. The networks were trained on public
 research datasets (YuNet on WIDER FACE; SFace on CASIA-WebFace, VGGFace2 or MS-Celeb-1M, the SFace repository says all three were used for its paper's
 experiments, and does not say which produced the OpenCV Zoo's file), and those datasets have their own terms, which we cannot verify or grant. The
@@ -315,9 +354,71 @@ read the datasets' terms before enabling the feature in a commercial setting.
 
 | Candidate | Why not |
 | --- | --- |
-| InsightFace pretrained models (`buffalo_l`, `buffalo_s`, `antelope`, SCRFD, ArcFace R50/R100, ...) | Excluded by rule: "The training data containing the annotation (and the models trained with these data) are available for non-commercial research purposes only", and the same for the downloaded models (`deepinsight/insightface` README, "License"). The code is MIT; the weights are not. |
+| InsightFace pretrained models (`buffalo_l`, `buffalo_s`, `antelope`, SCRFD, ArcFace R50/R100, ...) | **Not shipped and not the default**, by the rule above: "The training data containing the annotation (and the models trained with these data) are available for non-commercial research purposes only", and the same for the downloaded models (`deepinsight/insightface` README, "License"). The code is MIT; the weights are not. The two ArcFace recognizers (`w600k_mbf`, `w600k_r50`) are **offered opt-in**, downloaded at run time by the person who runs the worker, never redistributed by us: see "Better recognizers, opt in". The SCRFD detectors, ArcFace R100 and the rest are not offered (YuNet is the detector and stays the baked-in one). |
 | ONNX Model Zoo ArcFace (`arcfaceresnet100-8`, `-11-int8`) | The repository is Apache 2.0, but the weights are InsightFace's models trained on refined MS-Celeb-1M (the README names it): the weights' own terms are unclear, so excluded. Also 249 MB (63 MB int8), too big for the worker. |
 | SFace int8 (same repository and licence as SFace) | Measured below: slower here (90 ms against 25 ms a face) and less accurate. |
+| ArcFace as the *default* | It is more accurate (below) but its weights cannot go in an image or be a default; an install that does not opt in is unchanged. |
+
+## Better recognizers, opt in
+
+SFace is the default and stays it: an install that sets nothing runs exactly what it ran before. Two more accurate recognizers can be switched on, both ArcFace networks trained on
+WebFace600K and published by InsightFace as `w600k_mbf.onnx` (MobileFaceNet, 14 MB, `buffalo_s`) and `w600k_r50.onnx` (ResNet-50, 174 MB, `buffalo_l`). The detector is still YuNet, from the image.
+
+| `FACES_RECOGNIZER` | Network | Weights | Fingerprint | Time per face (1 thread) | Memory (loaded, after scanning) | TAR at FMR 1e-3 on the public set (as found / face 32 px / 24 px) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `sface` (default) | SFace | 39 MB, in the image, Apache 2.0 | 128 | 36 ms | 66 MB, 113 MB | 95.8 % / 92.7 % / 77.9 % |
+| `arcface-mbf` | ArcFace MobileFaceNet | 14 MB, downloaded | 512 | 16 ms | 50 MB, 105 MB | 99.1 % / 96.7 % / 90.3 % |
+| `arcface-r50` | ArcFace ResNet-50 | 174 MB, downloaded | 512 | 180 ms | 285 MB, 311 MB | 100 % / 100 % / 99.1 % |
+
+(Measured on a shared dev box, see "Bake-off" and "Cost: time and memory"; a 2 vCPU VPS is slower. The 24 px column is faces the detector can barely find: it says how much a small face costs,
+not that such faces are fingerprinted, the job's minimum is still 32 px.) What they buy: fewer people split in two and fewer look-alikes joined, most visibly for small and for older photos.
+What they cost: MobileFaceNet nothing worth speaking of (it is faster than SFace); ResNet-50 about five times the CPU time of SFace per face, about twice per photo (243 ms against 121 ms median, with the detector), and roughly **200 MB more memory** while it works.
+
+Admins can see which recognizer is running, whether its weights are in place, the library's scan progress and the worker's last download error in **Admin > Health > Face recognition**
+(read only; `docs/admin.md`, "Health"), and while SFace is active that card suggests this change with the lines to copy. The setting stays in the env file.
+
+### The licence, in plain words
+
+InsightFace's models are published for **non-commercial research purposes only** (`github.com/deepinsight/insightface#license`: "The training data containing the annotation (and the models trained with these data)
+are available for non-commercial research purposes only"). We are not lawyers and this is not legal advice, but it means: do not use them in a product or service you sell or operate for others, or inside a
+business. Whether running them on your own family's photos counts as research is for you to judge. Because of that:
+
+- **Nothing of InsightFace is in this repository or in any image.** The weights are downloaded by *your* worker, on your request, from a third-party mirror.
+- Choosing one needs **`FACES_ACCEPT_INSIGHTFACE_LICENSE=1`** as well as `FACES_RECOGNIZER`. Without it the worker and the assets service refuse to start, and the message says so and names the variable.
+  An unknown value of `FACES_RECOGNIZER` stops them too (also while `FACES_ENABLED` is off).
+- The default (`sface`) is unchanged and needs neither.
+
+### Switching on, and what the download does
+
+1. Set `FACES_RECOGNIZER=arcface-mbf` (or `arcface-r50`) and `FACES_ACCEPT_INSIGHTFACE_LICENSE=1` for the **worker and the assets service** (the compose files pass both), and restart them.
+2. The worker does not fetch anything at start. The first time the faces job has work and the model is needed, it downloads `recognition/model.onnx` of Immich's Hugging Face mirror of the InsightFace
+   pack (`immich-app/buffalo_s` at commit `0ff1751885575e62e084dff70549ce24a11fa5dc` for MobileFaceNet, `immich-app/buffalo_l` at `d09715916a0778919a770c343533641e250b8699` for ResNet-50, both 2025-03-15) into `FACES_DOWNLOAD_DIR`
+   (default `/var/lib/cyanotype/models/faces`, the `faces_models` volume of the compose files: empty until you opt in, and writable by the worker's user). The download goes to a temporary name, is hashed as it arrives and is renamed into place
+   only when its length and sha256 are the pinned ones (`apps/worker/src/face_download.rs`: sha256 `9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f` for MobileFaceNet, `4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43` for ResNet-50). Those are byte for byte the files of the InsightFace v0.7 release
+   zips that the bake-off measured. A verified file is reused by every later start (it is hashed once per process); a file that does not match is replaced, never loaded.
+3. If the download fails (no network, the mirror is down, a wrong file) the worker **logs an error and tries again later** (after 1, 2, 4 ... up to 15 minutes), counts `faces.model_unavailable`, and goes on with everything else: it
+   happens before a face job is claimed, so no job loses an attempt and nothing else waits. Photos simply stay unscanned until it works. A host that cannot reach `huggingface.co` can put the verified file in the
+   directory itself (named `arcface-mbf.onnx` or `arcface-r50.onnx`).
+4. The sweep finds every photo the new model has not scanned and queues it at backfill priority, so the whole library is scanned again, in the background behind everything else.
+
+### What the owner sees while it switches
+
+Nothing is thrown away and nobody has to do anything. Decisions are carried from each photo's old faces to its new ones as the photo is rescanned (by box overlap: the detector is the same, so the boxes are the same).
+The test `switching_the_recognizer_keeps_every_decision_and_switching_back_half_way_loses_none` (`crates/cyanotype-core/tests/people.rs`) checks, after every single photo, that the owner's view is identical to before: the same people with the same names and
+counts, every face's person and who put it there (`user` stays `user`), "not this person" rejections, "Not a face" marks and chosen covers; and
+`switching_to_an_opt_in_recognizer_rescans_and_keeps_the_owners_decisions` (`apps/worker/src/faces.rs`) does the same with the real YuNet, SFace and MobileFaceNet networks on a portrait.
+
+- **Right away:** the People page, names, counts, covers and the faces drawn on a photo are as before: they are read from the old faces until a photo has been rescanned, and from the new ones after.
+- **While the library is rescanned** (about the time of the first backfill: hours for a big library, see "Cost"): "Is this X?" suggestions and the count of them on a person's card come from faces the new model has scanned, so they are **thin or absent at the start
+  and fill in as the scan proceeds**; a photo uploaded meanwhile is scanned by the new model, and can only join a person through the faces already rescanned; people the grouping run would have made from unassigned faces appear when enough of them are rescanned. Existing people do not
+  look emptier: nothing is counted twice and nothing is dropped. Automatic assignments the old model made are carried over as they were (the new model does not re-judge them: a wrong one is fixed with "Not this person" as always).
+- **When every photo is covered**, the worker removes the old model's rows (the next sweep, within 15 minutes) and the data of the old model is gone. Its fingerprints are not kept anywhere else.
+- **A face without a fingerprint** (under 32 px) is carried over by its box the same way.
+- **Switching back** (set `FACES_RECOGNIZER` to `sface` or unset it) is the same thing the other way: SFace is used again from the image, the library is scanned again, the decisions follow. It also works **half way**: if you go back before the library is
+  covered, the photos the second model already took are scanned again by the first, and decisions come back with them (the test above does exactly that; without the fix that came with this feature a half-way switch back would have pruned the rows that held them).
+- **Cost of the double:** a second set of fingerprints exists until the old ones are pruned (512 half-precision numbers is 1 KB a face, with its index, against 256 B for SFace), and the CPU time of one more backfill.
+
+Not verified: a real library, with real faces and real names, through a real switch and back. The transition was tested with the grouping code and the three networks on public photos and with synthetic fingerprints, not in a running deployment.
 
 ## Bake-off
 
@@ -347,7 +448,8 @@ stays with the photographers. So the set is self-assembled from Wikimedia Common
 Run it: `scripts/fetch-face-eval-set.sh models/face-eval`, `scripts/fetch-models.sh` and
 `LOCK=models/faces-bakeoff.lock scripts/fetch-models.sh models/faces`, then
 `FACES_MODEL_DIR=models/faces FACES_EVAL_DIR=models/face-eval cargo test --release -p cyanotype-faces --test bakeoff -- --ignored --nocapture`.
-Time and memory: `cargo run --release -p cyanotype-faces --example bench` (its header says how).
+The opt-in recognizers are measured too when their files are in `FACES_MODEL_DIR` as `arcface_mbf_w600k.onnx` and `arcface_r50_w600k.onnx` (nothing fetches them, in CI or here: put them there from the InsightFace v0.7 release
+zips or the Hugging Face files the worker downloads; they are the same bytes, see below). Time and memory: `cargo run --release -p cyanotype-faces --example bench` (its header says how; `--arcface FILE` runs an ArcFace network).
 
 ### Verification accuracy
 
@@ -358,6 +460,24 @@ false-match rate (FMR); the threshold is read off the impostor pairs.
 | --- | --- | --- | --- | --- | --- | --- |
 | **SFace (float)** | 37 MB | 99.1 % | **95.8 %** | cosine 0.349 | 0.9996 | 25 ms |
 | SFace (8-bit) | 10 MB | 98.8 % | 94.0 % | cosine 0.367 | 0.9995 | 90 ms |
+
+**With the opt-in ArcFace recognizers** (the same photos, detector and alignment, measured by `tests/bakeoff.rs` in Rust on the shared dev box, release build, 2 threads, 130 photos of 22 people, 336 genuine and 8,049 impostor pairs;
+the SFace row is this run's, it reproduces the one above). TAR at FMR 1e-3 with each condition's own threshold. "Face 32 px" and "24 px": every photo is scaled down until the face's shorter side is that many pixels, the face is found again by
+YuNet on the small picture, aligned and fingerprinted:
+
+| Recognizer | TAR @ 1e-2 | threshold for 1e-3 | AUC | **as found** | **face 32 px** | **face 24 px** | time per face |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| SFace | 99.1 % | cosine 0.349 | 0.9996 | 95.8 % | 92.7 % | 77.9 % | 23 ms |
+| ArcFace MobileFaceNet (`w600k_mbf`) | 100 % | cosine 0.212 | 1.0000 | 99.1 % | 96.7 % | 90.3 % | 16 ms |
+| ArcFace ResNet-50 (`w600k_r50`) | 100 % | cosine 0.193 | 1.0000 | 100 % | 100 % | 99.1 % | 104 ms (contended) |
+
+A cross-check in Python on the same set (not part of the repository) read 95.2 / 99.4 / 100 % as found and, for 32 and 24 px, SFace 95.5 / 88.1, MobileFaceNet 98.8 / 96.7, ResNet-50 100 / 100 %. The two agree on the order and, as found, within
+a point (95.2 % is also what this run reads for SFace at the published 0.363 threshold, see above; the Python run's threshold rule was not compared). **They disagree on small faces:** the Rust figures for 32 and 24 px are lower (SFace 92.7 / 77.9 against 95.5 / 88.1), most
+probably because of how the face is shrunk (here the whole photo is scaled and YuNet finds the face and its landmarks again on the small picture, so a worse detection adds to the recognizer's own loss), which we did not reproduce the Python side of. The size of the advantage of ArcFace
+over SFace for small faces is therefore a range, not a number; the direction is not in doubt.
+
+**The weights are the same.** The files of Immich's Hugging Face mirror, at the commits the worker downloads, are byte for byte the InsightFace v0.7 release zips' (`buffalo_s.zip`'s `w600k_mbf.onnx` and `buffalo_l.zip`'s `w600k_r50.onnx`) that were measured:
+`9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f` (13,616,099 bytes) and `4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43` (174,383,860 bytes), compared on 2026-12-06.
 
 At OpenCV's published cosine threshold of 0.363 the float model has a TAR of 95.2 % and an FMR of 0.05 % on this set, so the published threshold
 carries over. (The same crops fed as BGR instead of RGB give 94.3 %: the channel order matters little to this model; RGB is what OpenCV's own
@@ -403,6 +523,9 @@ So 32 px is where a fingerprint becomes dependable, and that is the size the set
 | `FACES_ENABLED` | worker, assets | `0` | `1`, `true`, `yes`, `on` switch it on. Must be the same for both services. |
 | `WORKER_FACES_THREADS` | worker | `1` | Intra-op threads of the two sessions (1 leaves a core of a 2 vCPU host to thumbnails and Postgres; 2 takes about 30 % off the time). |
 | `FACES_MODEL_DIR` | worker | `<SEARCH_MODEL_DIR>/faces`, i.e. `/opt/cyanotype/models/faces` | Where `yunet.onnx` and `sface.onnx` are. |
+| `FACES_RECOGNIZER` | worker, assets | `sface` | `sface`, `arcface-mbf` or `arcface-r50` (any case). Read once at start by both services, which must agree; unknown values stop them at start. The two ArcFace ones are opt-in, see "Better recognizers, opt in". |
+| `FACES_ACCEPT_INSIGHTFACE_LICENSE` | worker, assets | `0` | `1`, `true`, `yes`, `on`: you accept that InsightFace's weights are for non-commercial research only. Required by `arcface-mbf` and `arcface-r50` (both services refuse to start without it), ignored by `sface`. |
+| `FACES_DOWNLOAD_DIR` | worker | `/var/lib/cyanotype/models/faces` | Where an opt-in recognizer's weights are downloaded and kept (a persistent, writable directory: the `faces_models` volume in the compose files). Unused by `sface`. |
 
 Fixed in code (`apps/worker/src/faces.rs`, `crates/cyanotype-faces`): detector input 1280 px on the long edge (previews are smaller and are not
 enlarged), score threshold 0.7, overlap threshold 0.3, at most 64 faces per photo, 32 px minimum for a fingerprint, unload after 300 s idle,
@@ -410,9 +533,10 @@ sweep every 900 s.
 
 An unload also trims the allocator so the memory goes back to the OS (`apps/worker/src/memory.rs`, see docs/pets.md).
 
-**Changing the model.** `crates/cyanotype-core/src/faces.rs` has `MODEL` and `VERSION`; `models/faces.lock` pins the files. A new model gets a new
-id (and its own HNSW index in a migration, like `0029_faces.sql` does: the index is partial on `model`), a change of how faces are made a higher
-`VERSION`; the `faces` job's version is `VERSION`, so a new one must be higher than every version before it. Either scans the library again at low
+**Changing the model.** `crates/cyanotype-core/src/faces.rs` has `VERSION` and the model descriptors (`faces::Model`: the id stored in `faces.model`, the dimension, the name of the
+HNSW index, the weights' file name, how the crop is fed to the network and the people thresholds); `models/faces.lock` pins SFace's files and `apps/worker/src/face_download.rs` the downloaded ones. A new model gets a new descriptor with a
+new id (and its own HNSW index in a migration, like `0029_faces.sql` and `0039_faces_arcface.sql` do: the index is partial on `model`, and every people query builds its `halfvec(N)` cast and its `model = ...` predicate from the
+descriptor so that the planner uses that index), a change of how faces are made a higher `VERSION`; the `faces` job's version is `VERSION`, so a new one must be higher than every version before it. Either scans the library again at low
 priority; the previous rows stay until every photo has the new ones, then the worker removes them.
 
 ## Cost: time and memory
@@ -441,6 +565,23 @@ that stay resident plus runtime slack; the face models add about 75 MB when all 
 tensor of about 15 MB, the activations) is paid for out of the shared budget (96 MB per job). The limit is unchanged; `worker.rss_bytes` and
 `faces.model_loaded` show it live.
 
+**With the opt-in recognizers** (`cargo run --release -p cyanotype-faces --example bench -- --threads 1 --rounds 2 [--arcface FILE] <the 130 evaluation photos>`, measured on the shared 4-core dev box, release build, one thread, each photo
+scaled to 1440 px; resident memory is `VmRSS`; the SigLIP 2 tower was not loaded in this run, so these are the face models alone and the rows above stand for it):
+
+| | SFace | ArcFace MobileFaceNet | ArcFace ResNet-50 |
+| --- | --- | --- | --- |
+| load time | 197 ms | 112 ms | 955 ms |
+| resident after loading | 66 MB | 50 MB | **285 MB** |
+| resident after scanning the 130 photos twice | 113 MB | 105 MB | **311 MB** |
+| process peak (includes the benchmark's decode of the full-size originals) | 283 MB | 261 MB | 469 MB |
+| alignment and fingerprint per face (busiest photo, 8 faces) | 36 ms | 16 ms | 180 ms |
+| median / p95 per photo, with the decode of the original, second round | 121 / 213 ms | 104 / 215 ms | 243 / 490 ms |
+
+*Does it fit the 1280m worker?* SFace and MobileFaceNet: yes, as above (MobileFaceNet is a little smaller). **ArcFace ResNet-50 holds about 200 MB more** than SFace (311 against 113 MB once it has scanned), which is most of the slack the 1280m limit
+had left (640 MB budget + the search models + the face models + libheif and allocator slack). The models are outside the byte budget, so for that model a faces job holds `R50_TRANSIENT_BYTES` of it (the usual 96 MB plus the
+200 MB: while it scans, other jobs get less of the budget) and the model is dropped after **one** idle minute instead of five (`apps/worker/src/faces.rs`). That keeps the worst case inside the limit as far as we could measure but leaves little room: **on a host with memory
+to spare, raise the worker's memory limit to 1536m when you choose `arcface-r50`** (`WORKER_MEM_LIMIT=1536m` in `.env.prod`; the default stays 1280m). Not measured: the whole worker at its limit with ResNet-50, the search models and an upload burst together.
+
 *Backfill of 50,000 photos.* About 105 ms of model time per photo here, plus the preview's decode, its download and the database write (about 40 ms):
 roughly 0.15 s a photo. A shared 2 vCPU VPS with one thread is slower than this machine, by 1.5 to 2 times, and a family library has more faces per photo
 than this mix: **plan on 3 to 5 hours** for 50,000 photos at the default one thread (2 to 3 hours with two), in the background behind uploads, search
@@ -448,15 +589,18 @@ indexing and text. The queue is a job per photo; `GET /assets/processing` shows 
 
 ## Operating it
 
-- Turn on: set `FACES_ENABLED=1` in `.env.prod`, redeploy (`docs/deploy.md`). Nothing to install: the models are in the worker image.
+- Turn on: set `FACES_ENABLED=1` in `.env.prod`, redeploy (`docs/deploy.md`). Nothing to install: the models are in the worker image. (Opt-in recognizers: "Better recognizers, opt in".)
 - Watch: `GET /assets/processing` (`faces`: `scanned`, `total`, `found`, `queued`, `running`, `failed`, `percent`), the Datadog dashboard
   (backlog, photos per minute, time per photo, faces per photo), and the metrics below. Failed `faces` jobs show in the failure list and "Retry
   failed" requeues them.
 - Turn off: unset it and restart. Existing data stays until you delete it.
 - Delete: `cyanotype faces delete --apply` (above).
 
-Metrics (`docs/observability.md`): `cyanotype.faces.model_loaded` (gauge), `cyanotype.faces.duration` (ms per photo, tag `model`),
-`cyanotype.faces.per_photo` (faces found per photo), `cyanotype.faces.model_load_ms`, the `faces` kind of `queue.*` and `jobs.*`.
+The active recognizer is reported in three places: the worker's start-up log line `face recognizer` (`model`, `recognizer`), the `faces` entry of `GET /assets/processing` (`model`, the id stored with the faces, and `recognizer`, the
+`FACES_RECOGNIZER` value) and the `model` tag of the metrics below.
+
+Metrics (`docs/observability.md`): `cyanotype.faces.model_loaded` (gauge, tag `model`), `cyanotype.faces.duration` (ms per photo, tag `model`),
+`cyanotype.faces.per_photo` (faces found per photo), `cyanotype.faces.model_load_ms`, `cyanotype.faces.model_unavailable` (an opt-in model could not be downloaded or verified), the `faces` kind of `queue.*` and `jobs.*`.
 
 ## Tests
 
@@ -473,7 +617,12 @@ Metrics (`docs/observability.md`): `cyanotype.faces.model_loaded` (gauge), `cyan
   `routes/people_tests.rs`: the switch (every People route a `404` while off), the list with counts and covers, owner isolation on every verb, rename/hide/cover
   with bad input, merge and delete, the bulk changes (hide, show, delete, merge with the name rules; all or nothing; another owner's id is a `404`), the cover choices (paged, hidden photos,
   owner), the pending count (right, one query's worth for every person, never from another owner's faces, moves with a Yes and a No), "not this person", assign and reject, suggestions, the Hidden view, a photo's faces, and that no share link carries anything of it.
-- `crates/cyanotype-core/tests/people.rs`: a rescan after a rotate, a version change and a model change keeps people, rejections and covers; grouping makes people only
+- Recognizers: `cyanotype_core::faces` (unit: the settings are read strictly, an unknown value and a missing licence acceptance are errors that name the variable, ids and indexes are distinct, every model has its migration index), `people_math` (unit:
+  every threshold set keeps the orderings), `cyanotype-faces` `sface.rs` (unit: SFace's input is byte for byte what it was, ArcFace's is `(x - 127.5) / 127.5`), `apps/worker/src/face_download.rs` (unit, against a local HTTP server: a
+  verified download is installed and reused, a wrong, short, long or failed one is never installed and leaves nothing behind, an unwritable directory is an error naming `FACES_DOWNLOAD_DIR`), and a model switch with the real networks in
+  `apps/worker/src/faces.rs` (runs when `FACES_TEST_WEIGHTS_DIR` has `arcface_mbf_w600k.onnx`; CI has none and skips it).
+- `crates/cyanotype-core/tests/people.rs`: **switching the recognizer** (SFace to MobileFaceNet and back, half way to ResNet-50 and back to SFace: after every rescanned photo the owner's view, people, names, counts, who decided, rejections, not-a-face marks
+  and covers, is identical; and the grouping run in the middle changes nothing); a rescan after a rotate, a version change and a model change keeps people, rejections and covers; grouping makes people only
   from enough faces; a new face joins the right person and never one it was rejected from; the owner's decisions win and other owners are invisible; faces of one
   photo are never one person; the queue (quiet period, queued scans, newer requests); suggestions; cascades; `delete_all`; the HNSW index is used. `people_math`
   has the unit tests of the arithmetic. Web: `peopleText.test.ts`, `People.test.tsx`, `PersonPage.test.tsx`, `FaceChips.test.tsx` and `e2e/people-layout.spec.ts`

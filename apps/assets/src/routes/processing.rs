@@ -91,7 +91,9 @@ pub(super) struct FacesProgress {
     queued: i64,
     running: i64,
     failed: i64,
+    /// The model id of the active recognizer, and its `FACES_RECOGNIZER` value (docs/faces.md).
     model: &'static str,
+    recognizer: &'static str,
     /// Whole percent of the library scanned (100 for an empty library).
     percent: u8,
 }
@@ -224,7 +226,7 @@ pub(super) async fn status(State(s): State<AppState>, user: ImportUser) -> ApiRe
         (text.read * 100 / text.total).clamp(0, 100) as u8
     };
 
-    let faces = faces_progress(&s.db, user.id, faces::enabled()).await?;
+    let faces = faces_progress(&s.db, Some(user.id), faces::enabled(), s.faces_model).await?;
     let pets = pets_progress(&s.db, user.id, s.pets_enabled.then(|| pets_basis(model))).await?;
 
     let (queued, running, failed) = by_kind
@@ -314,7 +316,12 @@ async fn pets_progress(
 }
 
 /// How far finding faces has got for one owner; `None` while the feature is off.
-async fn faces_progress(db: &sqlx::PgPool, owner: Uuid, enabled: bool) -> ApiResult<Option<FacesProgress>> {
+pub(super) async fn faces_progress(
+    db: &sqlx::PgPool,
+    owner: Option<Uuid>,
+    enabled: bool,
+    m: &faces::Model,
+) -> ApiResult<Option<FacesProgress>> {
     if !enabled {
         return Ok(None);
     }
@@ -322,13 +329,13 @@ async fn faces_progress(db: &sqlx::PgPool, owner: Uuid, enabled: bool) -> ApiRes
         "SELECT count(*) FILTER (WHERE j.state = 'queued'), count(*) FILTER (WHERE j.state = 'running'),
                 count(*) FILTER (WHERE j.state = 'failed')
          FROM jobs j JOIN assets a ON a.id = j.asset_id
-         WHERE a.owner_id = $1 AND a.purging_at IS NULL AND j.kind = 'faces' AND j.version = $2",
+         WHERE ($1::uuid IS NULL OR a.owner_id = $1) AND a.purging_at IS NULL AND j.kind = 'faces' AND j.version = $2",
     )
     .bind(owner)
     .bind(faces::VERSION)
     .fetch_one(db)
     .await?;
-    let p = faces::progress(db, owner, faces::MODEL, faces::VERSION)
+    let p = faces::progress_of(db, owner, m.name, faces::VERSION)
         .await
         .map_err(cyanotype_service::ApiError::Internal)?;
     let percent = if p.total <= 0 {
@@ -343,7 +350,8 @@ async fn faces_progress(db: &sqlx::PgPool, owner: Uuid, enabled: bool) -> ApiRes
         queued,
         running,
         failed,
-        model: faces::MODEL,
+        model: m.name,
+        recognizer: m.setting,
         percent,
     }))
 }
@@ -555,7 +563,7 @@ mod tests {
         faces::store(
             &t.pool,
             a1,
-            faces::MODEL,
+            faces::SFACE.name,
             faces::VERSION,
             &std::array::from_fn::<_, 2, _>(|_| faces::NewFace {
                 bbox: [0.1, 0.1, 0.2, 0.2],
@@ -566,7 +574,7 @@ mod tests {
         )
         .await
         .unwrap();
-        faces::store(&t.pool, b1, faces::MODEL, faces::VERSION, &[])
+        faces::store(&t.pool, b1, faces::SFACE.name, faces::VERSION, &[])
             .await
             .unwrap();
         for (id, state) in [(a2, "queued"), (b1, "failed")] {
@@ -583,15 +591,26 @@ mod tests {
         assert!(body.get("faces").is_none(), "{body}");
         assert_eq!(body["active"], json!(false));
         // On: this owner's progress.
-        let p = faces_progress(&t.pool, alice, true).await.unwrap().unwrap();
+        let p = faces_progress(&t.pool, Some(alice), true, &faces::SFACE)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             serde_json::to_value(&p).unwrap(),
             json!({"scanned": 1, "total": 2, "found": 2, "queued": 1, "running": 0, "failed": 0,
-                   "model": faces::MODEL, "percent": 50})
+                   "model": faces::SFACE.name, "recognizer": "sface", "percent": 50})
         );
-        let p = faces_progress(&t.pool, bob, true).await.unwrap().unwrap();
+        let p = faces_progress(&t.pool, Some(bob), true, &faces::SFACE)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((p.scanned, p.failed, p.found), (1, 1, 0));
-        assert!(faces_progress(&t.pool, alice, false).await.unwrap().is_none());
+        assert!(
+            faces_progress(&t.pool, Some(alice), false, &faces::SFACE)
+                .await
+                .unwrap()
+                .is_none()
+        );
         t.teardown().await;
     }
 

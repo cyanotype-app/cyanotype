@@ -21,6 +21,8 @@ fast_image_resize = "6.1.0"
 kamadak-exif = "0.6.1"
 thumbhash = "0.1.0"
 sha2.workspace = true
+# Downloads the opt-in face recognizers (face_download.rs). The version and features the CLI already uses: nothing new in Cargo.lock.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde_json.workspace = true
 webp = "0.3.1"
 # HEIC/HEIF/AVIF. libheif is vendored (pinned by this crate version: libheif-sys 5.3.2 = libheif 1.23.7)

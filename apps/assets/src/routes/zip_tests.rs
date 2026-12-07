@@ -48,6 +48,7 @@ impl Env {
             text: std::sync::Arc::new(FakeText::default()),
             search: default_search(),
             faces_enabled: false,
+            faces_model: &cyanotype_core::faces::SFACE,
             pets_enabled: false,
         })
     }

@@ -5,6 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+/// The thresholds below are SFace's. A cosine means something different to every recognizer, so each model has its own set
+/// ([`Thresholds`], carried by `crate::faces::Model`); the arithmetic in this file takes what it needs as arguments.
+///
 /// SFace's published threshold for "the same person" (cosine). Used where two faces are known to be of the same photo, so a
 /// stranger is far less likely than in a library: carrying a decision over to the new scan of its photo (below).
 pub const SAME_FACE: f32 = 0.363;
@@ -39,6 +42,67 @@ pub const JOIN: f32 = 0.55;
 pub const SUGGEST: f32 = 0.45;
 /// Nearest neighbours asked of the index per face when looking for edges, and for a person to join.
 pub const NEIGHBOURS: i64 = 12;
+
+/// One model's set of the thresholds above (docs/faces.md, "How the thresholds were chosen").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thresholds {
+    /// The same face in the same photo (carrying a decision over to a new scan).
+    pub same_face: f32,
+    /// "Is this X?" lists faces at least this like the centre of X.
+    pub suggest: f32,
+    /// Two groups of unassigned faces join when their centres are at least this alike.
+    pub merge: f32,
+    /// Edges of the grouping graph.
+    pub link: f32,
+    /// A group joins a known person when the centres are at least this alike.
+    pub join: f32,
+    /// A face joins the person of its nearest known face at this similarity, with `assign_margin` over the next person.
+    pub assign: f32,
+    pub assign_margin: f32,
+}
+
+impl Thresholds {
+    pub const SFACE: Self = Self {
+        same_face: SAME_FACE,
+        suggest: SUGGEST,
+        merge: MERGE,
+        link: LINK,
+        join: JOIN,
+        assign: ASSIGN,
+        assign_margin: ASSIGN_MARGIN,
+    };
+    /// ArcFace ResNet-50 (WebFace600K). Provisional: equal stranger-match risk on the public set, moved toward 0.5; `suggest` was raised from
+    /// 0.35 after a check against one real library's answers, and `merge` from 0.40 to stay above it (docs/faces.md).
+    pub const ARCFACE_R50: Self = Self {
+        same_face: 0.25,
+        suggest: 0.42,
+        merge: 0.43,
+        link: 0.45,
+        join: 0.45,
+        assign: 0.50,
+        assign_margin: 0.06,
+    };
+    /// ArcFace MobileFaceNet (WebFace600K). Provisional, like [`Self::ARCFACE_R50`].
+    pub const ARCFACE_MBF: Self = Self {
+        same_face: 0.27,
+        suggest: 0.36,
+        merge: 0.41,
+        link: 0.46,
+        join: 0.46,
+        assign: 0.52,
+        assign_margin: 0.07,
+    };
+
+    /// The orderings the grouping relies on (see the test in this file).
+    pub const fn is_ordered(&self) -> bool {
+        self.suggest < self.merge
+            && self.merge <= self.link
+            && self.link <= self.join
+            && self.join <= self.assign
+            && self.assign > self.same_face
+            && self.suggest > 0.0
+    }
+}
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -81,8 +145,8 @@ pub struct Seen<'a> {
 /// a rotate or a crop), then the boxes that overlap by [`SAME_BOX_IOU`] (a face without a fingerprint, or a new version of the
 /// model that kept the picture). One to one: an earlier face answers at most one new face, the strongest pair first.
 /// Fingerprints of another model are not compared, only boxes.
-pub fn match_faces(old: &[Seen], new: &[Seen]) -> Vec<Option<usize>> {
-    match_by(old, new, SAME_FACE, SAME_BOX_IOU)
+pub fn match_faces(old: &[Seen], new: &[Seen], same_face: f32) -> Vec<Option<usize>> {
+    match_by(old, new, same_face, SAME_BOX_IOU)
 }
 
 /// [`match_faces`] with the two thresholds given: the cosine at least which two fingerprints of one model are the same thing, and the
@@ -289,7 +353,7 @@ mod tests {
             seen([0.1, 0.6, 0.2, 0.2], Some(&e2)),
             seen([0.7, 0.7, 0.2, 0.2], Some(&e1)),
         ];
-        assert_eq!(match_faces(&old, &new), vec![Some(1), Some(0)]);
+        assert_eq!(match_faces(&old, &new, SAME_FACE), vec![Some(1), Some(0)]);
     }
 
     #[test]
@@ -304,7 +368,7 @@ mod tests {
             seen([0.12, 0.1, 0.2, 0.2], None),
             seen([0.9, 0.9, 0.05, 0.05], Some(&other)),
         ];
-        assert_eq!(match_faces(&old, &new), vec![Some(0), None, None]);
+        assert_eq!(match_faces(&old, &new, SAME_FACE), vec![Some(0), None, None]);
     }
 
     #[test]
@@ -313,14 +377,14 @@ mod tests {
         let old = [seen([0.1, 0.1, 0.2, 0.2], Some(&e))];
         // The same numbers at another place: the same model says yes; another model's numbers mean nothing, only the box counts.
         let moved = [seen([0.6, 0.6, 0.2, 0.2], Some(&e))];
-        assert_eq!(match_faces(&old, &moved), vec![Some(0)]);
+        assert_eq!(match_faces(&old, &moved, SAME_FACE), vec![Some(0)]);
         let mut other = moved;
         other[0].embedding = Some(("another", &e));
-        assert_eq!(match_faces(&old, &other), vec![None]);
+        assert_eq!(match_faces(&old, &other, SAME_FACE), vec![None]);
         let o2 = unit(&[0.0, 1.0]);
         let mut same_place = [seen([0.1, 0.1, 0.2, 0.2], Some(&o2))];
         same_place[0].embedding = Some(("another", &o2));
-        assert_eq!(match_faces(&old, &same_place), vec![Some(0)]);
+        assert_eq!(match_faces(&old, &same_place, SAME_FACE), vec![Some(0)]);
     }
 
     #[test]
@@ -409,7 +473,8 @@ mod tests {
     #[test]
     fn the_thresholds_are_ordered_the_way_the_rules_assume() {
         // Joining a person is harder than linking, which is harder than suggesting; the centre rules are not stricter than a link.
-        const { assert!(SUGGEST < MERGE && MERGE <= LINK && LINK <= JOIN && JOIN <= ASSIGN) };
-        const { assert!(ASSIGN > SAME_FACE && SUGGEST > 0.0) };
+        const { assert!(Thresholds::SFACE.is_ordered()) };
+        const { assert!(Thresholds::ARCFACE_MBF.is_ordered()) };
+        const { assert!(Thresholds::ARCFACE_R50.is_ordered()) };
     }
 }

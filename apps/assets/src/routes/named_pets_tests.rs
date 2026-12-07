@@ -1741,6 +1741,7 @@ async fn no_share_link_public_page_or_recovery_manifest_carries_a_pets_name_or_i
                 text: std::sync::Arc::new(crate::testutil::FakeText::default()),
                 search: crate::testutil::default_search(),
                 faces_enabled: false,
+                faces_model: &cyanotype_core::faces::SFACE,
                 pets_enabled: true,
             });
     let id = biscuit(&app, &s).await;

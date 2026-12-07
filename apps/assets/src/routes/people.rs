@@ -40,7 +40,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use cyanotype_core::{audit, faces, keys, people};
+use cyanotype_core::{audit, keys, people};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sqlx::FromRow;
@@ -172,7 +172,7 @@ async fn load(s: &AppState, owner: Uuid, unlock: bool, only: Option<Uuid>) -> Ap
     .fetch_all(&s.db)
     .await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let pending = people::pending_counts(&s.db, owner, only, unlock).await?;
+    let pending = people::pending_counts(&s.db, s.faces_model, owner, only, unlock).await?;
     // The cover: the chosen face when this session may see its photo, else the best face (the most confident, the largest).
     let covers: Vec<CoverRow> = sqlx::query_as(&format!(
         "SELECT DISTINCT ON (f.person_id) f.person_id, f.id, f.asset_id, f.box_x, f.box_y, f.box_w, f.box_h
@@ -768,7 +768,7 @@ pub(super) async fn suggestions(
         return Err(ApiError::NotFound);
     }
     let limit = q.limit.unwrap_or(12).clamp(1, MAX_SUGGESTIONS);
-    let found = people::suggestions(&s.db, user.id, id, unlock.0, limit).await?;
+    let found = people::suggestions(&s.db, s.faces_model, user.id, id, unlock.0, limit).await?;
     let mut items = Vec::with_capacity(found.len());
     for f in found {
         items.push(json!({
@@ -997,7 +997,7 @@ pub(super) async fn of_photo(
     )
     .bind(asset)
     .bind(user.id)
-    .bind(faces::MODEL)
+    .bind(s.faces_model.name)
     .fetch_all(&s.db)
     .await?;
     let dismissed: Vec<Value> = rows

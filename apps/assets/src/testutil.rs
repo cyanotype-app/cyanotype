@@ -85,6 +85,7 @@ pub fn app_with(
         text,
         search,
         faces_enabled: false,
+        faces_model: &cyanotype_core::faces::SFACE,
         pets_enabled: false,
     })
 }
@@ -109,6 +110,7 @@ pub fn app_with_features(pool: &PgPool, faces: bool, pets: bool) -> Router {
         text: Arc::new(FakeText::default()),
         search: default_search(),
         faces_enabled: faces,
+        faces_model: &cyanotype_core::faces::SFACE,
         pets_enabled: pets,
     })
 }
@@ -126,6 +128,7 @@ pub fn app_with_s3(pool: &PgPool) -> Option<(Router, Storage)> {
         text: Arc::new(FakeText::default()),
         search: default_search(),
         faces_enabled: false,
+        faces_model: &cyanotype_core::faces::SFACE,
         pets_enabled: false,
     });
     Some((app, storage))

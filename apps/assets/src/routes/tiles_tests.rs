@@ -52,6 +52,7 @@ async fn ranges_of_the_installed_archives_are_relayed_and_nothing_else_is() {
         text: std::sync::Arc::new(crate::testutil::FakeText::default()),
         search: crate::testutil::default_search(),
         faces_enabled: false,
+        faces_model: &cyanotype_core::faces::SFACE,
         pets_enabled: false,
     });
     let (_, key) = user(&t.pool, "tiles@example.com").await;

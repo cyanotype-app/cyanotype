@@ -130,6 +130,9 @@ COPY --from=faces /models /opt/cyanotype/models/faces
 COPY --from=pets /models /opt/cyanotype/models/pets
 COPY --from=builder /out/cyanotype-worker /usr/local/bin/app
 RUN if ldd /usr/local/bin/app | grep "not found"; then echo "worker has unresolved shared libraries (see above): add their packages to this stage" >&2; exit 1; fi
+# Where the worker keeps an opt-in face recognizer it downloads (FACES_DOWNLOAD_DIR, docs/faces.md): empty, and owned by the worker's user so that
+# a named volume mounted here (the compose files) starts out writable by it. No model weights are in the image.
+RUN install -d -o cyanotype -g cyanotype /var/lib/cyanotype/models/faces
 USER cyanotype
 ENTRYPOINT ["/usr/local/bin/app"]
 
