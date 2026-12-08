@@ -112,6 +112,8 @@ mod trips;
 #[cfg(test)]
 mod trips_tests;
 #[cfg(test)]
+mod upload_abort_tests;
+#[cfg(test)]
 mod upload_meta_tests;
 mod usage;
 #[cfg(test)]
@@ -159,6 +161,7 @@ fn routes_with(share_state: share_public::ShareState) -> Router<AppState> {
             "/assets/uploads/{upload_id}/parts/{number}",
             put(put_part).layer(DefaultBodyLimit::max(PART_SIZE as usize + BODY_LIMIT_MARGIN)),
         )
+        .route("/assets/uploads/{upload_id}", delete(abort_upload))
         .route("/assets", get(list))
         .route("/assets/count", get(count))
         .route("/assets/timeline", get(timeline::days))
@@ -1029,7 +1032,20 @@ async fn complete(
             });
         }
     }
-    s.storage.complete_multipart(&up.key, &req.upload_id, &parts).await?;
+    if let Err(e) = s.storage.complete_multipart(&up.key, &req.upload_id, &parts).await {
+        // An abort (`DELETE /assets/uploads/{id}`, the stale sweep) took the upload between the lookup and here: the same
+        // answer as a complete sent after it, not a storage failure.
+        // FOR SHARE waits for an abort that is still holding the row, so "gone" is not read too early.
+        let still_pending: Option<i32> = sqlx::query_scalar("SELECT 1 FROM uploads WHERE upload_id = $1 FOR SHARE")
+            .bind(&req.upload_id)
+            .fetch_optional(&s.db)
+            .await?;
+        return Err(if still_pending.is_some() {
+            e.into()
+        } else {
+            ApiError::NotFound
+        });
+    }
 
     // Trust but verify: the stored object must be the size the client declared.
     // (Content hash is re-verified by the metadata job, which has to read the bytes anyway.)
@@ -1046,6 +1062,32 @@ async fn complete(
     m.count("uploads.bytes", up.size_bytes.max(0) as u64, &tags);
 
     Ok((StatusCode::CREATED, Json(serde_json::json!({"asset_id": asset_id}))))
+}
+
+/// Give up an unfinished upload (a cancelled file in the browser tray): aborts the multipart upload in storage and forgets
+/// its row, so the stored parts and the reserved bytes (quota, daily cap) are released at once instead of after the stale
+/// sweep's 7 days. `204` when it was removed; `404` for an unknown id, someone else's, and one already aborted or
+/// completed (the row is gone then, indistinguishable from unknown), as `complete` and the part route answer. A client
+/// treats both as done. Safe against `complete`: see `janitor::abort_upload`.
+async fn abort_upload(
+    State(s): State<AppState>,
+    user: ImportUser,
+    Path(upload_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let owned: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM uploads WHERE upload_id = $1 AND owner_id = $2)")
+            .bind(&upload_id)
+            .bind(user.id)
+            .fetch_one(&s.db)
+            .await?;
+    if !owned {
+        return Err(ApiError::NotFound);
+    }
+    if !crate::janitor::abort_upload(&s.db, &s.storage, &upload_id).await? {
+        return Err(ApiError::NotFound);
+    }
+    metrics::global().count("uploads.aborted", 1, &[("source", "client")]);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize, FromRow, Clone)]

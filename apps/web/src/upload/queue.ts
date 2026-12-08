@@ -29,6 +29,8 @@ export interface UploadItem {
 
 export interface QueueDeps {
   api: Pick<Api, "checkUpload" | "putPart" | "completeUpload">;
+  /** Best effort, fire and forget: tells the server to drop the unfinished upload of a file cancelled after its check returned an `upload_id`. Failures are ignored. */
+  abortUpload?: (uploadId: string) => Promise<unknown>;
   /** `signal` aborts the read (the hash worker is terminated). */
   hash: (file: File, onProgress: (done: number) => void, signal?: AbortSignal) => Promise<string>;
   /** Backoff before retry `attempt` (1-based); tests pass 0. */
@@ -117,6 +119,10 @@ export class UploadQueue {
   private plans = new Map<number, UploadPlan>();
   /** Aborts the read or the send of a file that is in flight. */
   private runs = new Map<number, AbortController>();
+  /** The server-side upload session of a file between its check and its completion (ready or uploading), for a cancel to give up. */
+  private sessions = new Map<number, string>();
+  /** An abort call still out for a file, so a retry of the same file does not check (and resume the session) before it lands. */
+  private aborting = new Map<number, Promise<void>>();
   /** Files whose upload is being completed: that call cannot be taken back, so a cancel leaves them alone and they end up added. */
   private completing = new Set<number>();
   private listeners = new Set<() => void>();
@@ -215,7 +221,8 @@ export class UploadQueue {
     this.items = this.items.map((i) => {
       if (!pick(i) || !CANCELABLE.includes(i.status) || this.completing.has(i.id)) return i;
       any = true;
-      this.plans.delete(i.id); // a ready file's upload session stays open on the server (there is no abort call); it expires on its own
+      this.plans.delete(i.id);
+      this.abortSession(i.id);
       this.runs.get(i.id)?.abort();
       this.runs.delete(i.id);
       return { ...i, status: "canceled", error: undefined };
@@ -223,6 +230,25 @@ export class UploadQueue {
     if (!any) return;
     this.emit();
     this.pump();
+  }
+
+  /** Fire and forget: the server drops the cancelled file's open upload session (its parts, and the bytes it counts towards the daily cap). A failure is ignored: the janitor's 7-day sweep is the backstop. */
+  private abortSession(id: number, uploadId = this.sessions.get(id)) {
+    this.sessions.delete(id);
+    const abort = this.deps.abortUpload;
+    if (!uploadId || !abort) return;
+    let sent: Promise<unknown>;
+    try {
+      sent = Promise.resolve(abort(uploadId));
+    } catch (e) {
+      sent = Promise.reject(e);
+    }
+    const p: Promise<void> = sent
+      .then(() => {}, () => {})
+      .finally(() => {
+        if (this.aborting.get(id) === p) this.aborting.delete(id);
+      });
+    this.aborting.set(id, p);
   }
 
   /** Queue every failed file again except the ones a quota or daily cap refused (`retryBlocked` owns those). */
@@ -294,6 +320,7 @@ export class UploadQueue {
       void this.send(next.id, plan, run).finally(() => {
         if (this.runs.get(next.id) === run) this.runs.delete(next.id);
         this.completing.delete(next.id);
+        this.sessions.delete(next.id); // finished (a cancel already took it): a failed file's session stays on the server for the retry to resume
         this.sending--;
         this.pump();
       });
@@ -346,7 +373,8 @@ export class UploadQueue {
       if (signal.aborted) return;
       this.set(id, { status: "checking", progress: 1 });
       const takeout = await until(signal, Promise.resolve(takeoutOf?.()));
-      const check = await until(signal, this.deps.api.checkUpload({
+      await until(signal, this.aborting.get(id) ?? Promise.resolve()); // a retry after a cancel waits for that cancel's abort to land
+      const asked = this.deps.api.checkUpload({
         sha256,
         size_bytes: file.size,
         filename: file.name,
@@ -354,7 +382,10 @@ export class UploadQueue {
         file_modified_at: new Date(file.lastModified).toISOString(),
         transport: "proxy",
         ...(takeout ? { takeout } : {}),
-      }));
+      });
+      // `until` stops waiting at a cancel, but the server may still answer with an upload session nobody will use: give that up too.
+      void asked.then((c) => signal.aborted && c.status === "upload" && this.abortSession(id, c.upload_id), () => {});
+      const check = await until(signal, asked);
       if (signal.aborted) return; // canceled while the server was answering: never ready, never a duplicate row
       if (check.status === "exists") {
         this.set(id, { status: "duplicate", progress: 1, assetId: check.asset_id });
@@ -362,6 +393,7 @@ export class UploadQueue {
       }
       if (!this.current(id)) return; // cleared meanwhile
       this.plans.set(id, check);
+      this.sessions.set(id, check.upload_id);
       this.set(id, { status: "ready", progress: 0 });
     } catch (e) {
       if (!signal.aborted) this.fail(id, e);
@@ -426,6 +458,7 @@ export class UploadQueue {
         check.upload_id,
         etags.sort((a, b) => a.number - b.number),
       );
+      this.sessions.delete(id);
       const done = this.current(id);
       if (done) {
         const item = this.patch(done, { status: "done", progress: 1, assetId: asset_id });

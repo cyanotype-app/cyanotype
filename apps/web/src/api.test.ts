@@ -86,6 +86,16 @@ describe("api client", () => {
     expect(url).toBe("/assets/complete");
     expect(JSON.parse(init.body as string)).toEqual({ upload_id: "up/1", parts: [{ number: 1, etag: '"e"' }] });
   });
+
+  it("aborts an upload with DELETE on its percent-encoded id, and a 404 is an ApiError the caller may ignore", async () => {
+    const f = mockFetch(new Response(null, { status: 204 }));
+    await expect(api.abortUpload("up/1")).resolves.toBeUndefined();
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/assets/uploads/up%2F1");
+    expect(init.method).toBe("DELETE");
+    mockFetch(jsonRes(404, { error: "not found" }));
+    await expect(api.abortUpload("gone")).rejects.toMatchObject({ status: 404 });
+  });
 });
 
 describe("trash api", () => {
