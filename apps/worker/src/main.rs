@@ -111,13 +111,14 @@ async fn main() -> Result<()> {
     // of the decode budget: the container limit is the decode budget plus that plus runtime slack (docker-compose.prod.yml,
     // docs/build.md), and `embed.model_loaded` / `worker.rss_bytes` show it against the limit.
     let embed_busy = Arc::new(Semaphore::new(1));
+    // One LISTEN connection for every loop below; each loop gets a waker for its own kinds (`jobs::JobHub`).
+    let hub = jobs::JobHub::spawn(&db_cfg.url);
     let embed_task = if embed_model_present {
         let embedder = Arc::new(embed::Embedder::new(
             search_model,
             env_parse("WORKER_EMBED_THREADS", DEFAULT_EMBED_THREADS).max(1),
         ));
-        // Its own LISTEN connection: a shared wake-up would be consumed by whichever loop happened to be waiting.
-        let waker = jobs::JobWaker::spawn(&db_cfg.url);
+        let waker = hub.waker("embed", &[jobs::KIND_EMBED]);
         Some(tokio::spawn(embed::run_loop(
             ctx.clone(),
             embedder,
@@ -135,7 +136,7 @@ async fn main() -> Result<()> {
         let reader = Arc::new(ocr::Reader::new(
             env_parse("WORKER_OCR_THREADS", DEFAULT_EMBED_THREADS).max(1),
         ));
-        let waker = jobs::JobWaker::spawn(&db_cfg.url);
+        let waker = hub.waker("ocr", &[jobs::KIND_OCR]);
         Some(tokio::spawn(ocr::run_loop(
             ctx.clone(),
             reader,
@@ -166,7 +167,7 @@ async fn main() -> Result<()> {
     }
     let faces_task = if faces_on && faces::model_installed(faces_model) {
         let finder = Arc::new(faces::Finder::new(faces_threads, faces_model));
-        let waker = jobs::JobWaker::spawn(&db_cfg.url);
+        let waker = hub.waker("faces", &[jobs::KIND_FACES]);
         Some(tokio::spawn(faces::run_loop(
             ctx.clone(),
             finder,
@@ -198,7 +199,7 @@ async fn main() -> Result<()> {
         })
         .flatten();
     let pets_task = if let Some(finder) = pets_finder.filter(|_| pets::model_installed()) {
-        let waker = jobs::JobWaker::spawn(&db_cfg.url);
+        let waker = hub.waker("pets", &[jobs::KIND_PETS]);
         Some(tokio::spawn(pets::run_loop(
             ctx.clone(),
             Arc::new(finder),
@@ -241,8 +242,9 @@ async fn main() -> Result<()> {
         finding_pets,
         "worker started"
     );
-    // Instant pickup: a dedicated LISTEN connection (not from the pool) wakes the loop below.
-    let waker = jobs::JobWaker::spawn(&db_cfg.url);
+    // Instant pickup: the hub's dedicated LISTEN connection (not from the pool) wakes the loop below.
+    let kinds: Vec<&str> = handled_kinds().collect();
+    let waker = hub.waker("foreground", &kinds);
     tokio::spawn(sample_gauges(ctx.clone()));
     tokio::spawn(takeout_sweep(ctx.clone()));
     if embedding {
@@ -279,9 +281,8 @@ async fn main() -> Result<()> {
         }
         if !claimed {
             // Idle: sleep until a notification, the earliest delayed retry coming due, or the fallback poll.
-            let kinds: Vec<&str> = handled_kinds().collect();
             tokio::select! {
-                () = jobs::wait_for_work(&pool, &waker, &kinds, FALLBACK_POLL) => {}
+                _ = jobs::wait_for_work(&pool, &waker, &kinds, FALLBACK_POLL) => {}
                 _ = &mut shutdown => return drain(heavy, concurrency, embed_busy, background).await,
             }
         }

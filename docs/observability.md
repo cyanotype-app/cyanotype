@@ -98,6 +98,9 @@ configuration in Datadog (distributions would need percentile aggregation enable
 | `cyanotype.jobs.completed` | count | `kind`, `family`, `outcome` (`done`, `skipped`) | Jobs finished. |
 | `cyanotype.jobs.failed` | count | `kind`, `family`, `outcome:failed`, `permanent` | Jobs that failed for good (use `.as_count()` sums for rates). |
 | `cyanotype.jobs.retried` | count | `kind`, `family`, `outcome:retry` | Failures that will be retried. |
+| `cyanotype.jobs.queue_wait` | histogram (ms) | `kind`, `class` (`normal`; `backfill` = priority 10: migrations, model swaps, sweeps, which wait for hours by design) | From a job becoming runnable (`run_after`, so a retry counts from the end of its backoff) to a worker claiming it, sampled at every claim. Not recorded for a job reclaimed from a dead worker. With NOTIFY working, `class:normal` is milliseconds when the worker is idle and the length of the queue ahead of it when busy; a value near the 30 s poll on a short queue means notifications are not arriving. |
+| `cyanotype.queue.wakeups` | count | `loop` (`foreground`, `embed`, `ocr`, `faces`, `pets`), `source` (`notify` = a job of the loop's kinds was queued, or the listener reconnected; `due` = a delayed retry came due; `poll` = the 30 s safety net fired with nothing heard) | Why an idle worker loop woke up. A healthy idle worker shows `poll` about twice a minute per loop and `notify` per burst of uploads; mostly `poll` while jobs are being queued means missed notifications. |
+| `cyanotype.queue.listener_reconnects` | count | | The worker's LISTEN connection dropped and was re-established (every loop is woken once after each, because notifications sent meanwhile are lost). Backs off from 0.5 s to 30 s while it keeps failing. |
 | `cyanotype.jobs.duration` | histogram (ms) | `kind`, `family`, `outcome` | Wall time per job. |
 | `cyanotype.jobs.decoded_megapixels` | histogram | `kind`, `family` | Size of the image a thumbnail job decoded. |
 | `cyanotype.jobs.decode_path` | count | `path` (`jpeg_scaled`, `png_streamed`, `heif_tiled`, `heif`, `raw`, `full`), `family` | Which decoder a thumbnail job used. `full` is the plain full-size decode; a rising share for big JPEGs/HEICs means the reduced paths are being skipped. |
@@ -186,12 +189,14 @@ automatically; import them yourself:
 - **Monitors, API:** `for f in infra/datadog/monitors/*.json; do curl -X POST "https://api.us5.datadoghq.com/api/v1/monitor" -H "DD-API-KEY: $DD_API_KEY" -H "DD-APPLICATION-KEY: $DD_APP_KEY" -H "Content-Type: application/json" -d @$f; done`
   (application key with monitors_write). Re-running creates duplicates; update existing ones with `PUT /api/v1/monitor/{id}`.
 
-Monitors: job failures spike (more than 25 in 15 min), oldest queued job older than 30 min, worker container
+Monitors: job failures spike (more than 25 in 15 min), oldest queued job older than 30 min, jobs waiting long to start (p95 of
+`jobs.queue_wait`, `class:normal`, over 5 / 10 min for 30 min) and the job listener reconnecting (more than 10 reconnects in 30 min):
+both of those thresholds are untuned guesses, adjust them after a few weeks of real data. Also: worker container
 crash-looping (uptime under 2 min for 15 min), worker OOM kill, no job completing for 30 min while work is queued, and
 upload parts failing (warning above 5% of parts over 30 min, critical above 25%; the total is floored at 20 parts so a few
 parts cannot trip it).
 They have no notification handle: add `@you@example.com` (or a channel) to each `message` before importing. The queries
-use `{*}`; add `env:dev` inside the braces to scope them. The query syntax of all six was checked with Datadog's
+use `{*}`; add `env:dev` inside the braces to scope them. The query syntax of the first six was checked with Datadog's
 monitor validator; the metric names do not exist in Datadog until the first deploy that emits them, so a new monitor
 may show "no data" until then (they are set not to alert on no data).
 
@@ -213,11 +218,18 @@ may show "no data" until then (they are set not to alert on no data).
 
 A trigger on `jobs` (migration 0007) sends `pg_notify('jobs_queued', kind)` whenever a job becomes queued: an insert
 (upload complete, the pairing backfill, `reindex --rethumb`, ad-hoc SQL) or a transition back to `queued` (a retry
-after a failure, the retry endpoint). The worker holds one dedicated `LISTEN` connection (a `PgListener`, not a
-connection from the pool, so it cannot starve it) and wakes immediately. It still polls every 30 s as a safety net and
+after a failure, the retry endpoint). The worker holds **one** dedicated `LISTEN` connection for the whole process (a
+`PgListener`, not a connection from the pool, so it cannot starve it; `jobs::JobHub`) and fans each notification out by its payload
+(the kind) to the loops that handle that kind: an `embed` job wakes the embed loop only, an upload's `metadata` and `thumbnail`
+jobs wake the foreground loop only. Each loop holds at most one pending wake-up, so a 2,000-photo upload (2,000 commits)
+leaves each loop one wake-up to find them all, not 2,000. It still polls every 30 s as a safety net and
 for stale-job reclaim, sleeps exactly until the earliest delayed retry is due, and re-checks after every listener
 reconnect (notifications sent while disconnected are lost). Notifications are delivered only after the enqueuing
-transaction commits.
+transaction commits. Measured on the local harness (40 jobs enqueued while an idle claim loop waits): polling alone at a 2 s
+interval starts a job 1.6 to 2.0 s after the commit (p50 1.8 s; at the production 30 s poll that is up to 30 s); with NOTIFY, 3 to
+42 ms (p50 6.5 ms, p95 11 ms), with the 30 s poll still in place. `cargo test -p cyanotype-core --test jobs enqueue_to_start_latency
+-- --ignored --nocapture` reproduces it. The metrics above (`jobs.queue_wait`, `queue.wakeups`, `queue.listener_reconnects`) show the same
+in production.
 
 ## Turning on the Datadog Agent
 
