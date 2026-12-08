@@ -21,13 +21,15 @@ const Row = memo(function Row({ item: i, onRetry, onCancel, onVerify }: { item: 
   const running = i.status === "hashing" || i.status === "uploading";
   return (
     <li className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-4 py-2 text-[0.8125rem] last:border-b-0">
-      <span className="min-w-0 flex-1 truncate" title={i.file.name}>
+      <span className={cn("min-w-0 flex-1 truncate", i.status === "known" && "basis-full sm:basis-0")} title={i.file.name}>
         {i.file.name}
       </span>
       <span className="shrink-0 text-muted tabular-nums">{bytesLabel(i.file.size)}</span>
       <span
         className={cn(
-          "inline-flex min-w-0 max-w-[45%] items-center gap-1 truncate text-muted tabular-nums",
+          "inline-flex min-w-0 items-center gap-1 text-muted tabular-nums",
+          // "Already in library (not re-read)" is long: let it wrap onto its own line on a phone rather than cut the file name short.
+          i.status === "known" ? "max-w-full" : "max-w-[45%] truncate",
           i.status === "failed" && "text-danger",
           i.status === "done" && "text-accent",
         )}
