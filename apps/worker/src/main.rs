@@ -7,6 +7,7 @@ mod embedded;
 mod exif;
 mod face_download;
 mod faces;
+mod faces_small;
 mod finish;
 mod formats;
 mod handlers;
@@ -90,6 +91,8 @@ async fn main() -> Result<()> {
     let search_model = cyanotype_clip::Model::from_env()?;
     // An unknown FACES_RECOGNIZER, or an InsightFace one without FACES_ACCEPT_INSIGHTFACE_LICENSE, stops the worker here (also with faces off).
     let faces_model = cyanotype_core::faces::Model::from_env()?;
+    // The same for FACES_SMALL_FACES: a value that is not a yes or a no stops the worker here (docs/faces.md, "Small faces, opt in").
+    let small_faces = cyanotype_core::faces::small_faces_from_env()?;
     let embed_on = env_parse("WORKER_EMBED", 1u8) != 0;
     let embed_model_present = embed_on && embed::Embedder::model_installed(search_model);
     if embed_on && !embed_model_present {
@@ -160,12 +163,13 @@ async fn main() -> Result<()> {
         tracing::info!(
             model = faces_model.name,
             recognizer = faces_model.setting,
+            small_faces,
             "face recognizer"
         );
-        faces::announce(faces_model, faces_threads);
+        faces::announce(faces_model, faces_threads, small_faces);
     }
     let faces_task = if faces_on && faces::model_installed(faces_model) {
-        let finder = Arc::new(faces::Finder::new(faces_threads, faces_model));
+        let finder = Arc::new(faces::Finder::new(faces_threads, faces_model, small_faces));
         let waker = jobs::JobWaker::spawn(&db_cfg.url);
         Some(tokio::spawn(faces::run_loop(
             ctx.clone(),

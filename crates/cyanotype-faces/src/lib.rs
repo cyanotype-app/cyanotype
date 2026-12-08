@@ -8,6 +8,7 @@
 //! The licences, the models' provenance and the measurements that chose them are in `docs/faces.md`.
 pub mod align;
 mod sface;
+pub mod tiles;
 mod yunet;
 
 use std::path::{Path, PathBuf};

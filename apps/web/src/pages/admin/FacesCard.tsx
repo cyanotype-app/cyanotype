@@ -12,6 +12,7 @@ import {
   recognizerLine,
   scanLine,
   settingValue,
+  smallScanLine,
   weightsLine,
 } from "../../facesAdminText";
 import { Card, Mono, Notice } from "../../settings/kit";
@@ -132,6 +133,17 @@ export function FacesCard({ faces: f }: { faces: FacesHealth }) {
                   <div className="flex flex-col gap-1.5">
                     <span>{scanLine(f.progress)}</span>
                     <progress className="block h-2 w-full max-w-sm appearance-none overflow-hidden rounded-full bg-surface [&::-moz-progress-bar]:bg-accent [&::-webkit-progress-bar]:bg-surface [&::-webkit-progress-value]:bg-accent" max={100} value={f.progress.percent} aria-label="Photos scanned by this model" />
+                  </div>,
+                ],
+              ] as [string, ReactNode][])
+            : []),
+          ...(f.enabled && f.small_progress
+            ? ([
+                [
+                  "Small faces",
+                  <div className="flex flex-col gap-1.5">
+                    <span>{smallScanLine(f.small_progress)}</span>
+                    <progress className="block h-2 w-full max-w-sm appearance-none overflow-hidden rounded-full bg-surface [&::-moz-progress-bar]:bg-accent [&::-webkit-progress-bar]:bg-surface [&::-webkit-progress-value]:bg-accent" max={Math.max(f.small_progress.total, 1)} value={f.small_progress.scanned} aria-label="Photos searched for small faces" />
                   </div>,
                 ],
               ] as [string, ReactNode][])

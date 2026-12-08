@@ -55,6 +55,23 @@ describe("Face recognition card", () => {
     expect(within(card).queryByRole("checkbox")).toBeNull();
   });
 
+  it("shows the setting for small faces and, when it is on, how far the pass over the originals has got", () => {
+    const { rerender } = render(<FacesCard faces={faces()} />);
+    expect(screen.queryByText(/searched for small faces/)).toBeNull();
+    rerender(
+      <FacesCard
+        faces={faces({
+          settings: [{ name: "FACES_SMALL_FACES", value: "1" }],
+          small_progress: { scanned: 300, total: 1200, skipped: 120, faces: 41 },
+        })}
+      />,
+    );
+    const card = screen.getByRole("region", { name: "Face recognition" });
+    expect(within(card).getByText(/300 of 1,200 photos searched for small faces \(25%\) · 41 faces added · 120 skipped/)).toBeInTheDocument();
+    expect(within(card).getByRole("progressbar", { name: "Photos searched for small faces" })).toHaveValue(300);
+    expect(within(card).getByText("FACES_SMALL_FACES")).toBeInTheDocument();
+  });
+
   it("recommends the better model while SFace is active: licence, the exact lines, what happens after the restart", () => {
     render(<FacesCard faces={faces()} />);
     expect(screen.getByRole("heading", { name: "A more accurate face model is available" })).toBeInTheDocument();
