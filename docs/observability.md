@@ -231,6 +231,11 @@ interval starts a job 1.6 to 2.0 s after the commit (p50 1.8 s; at the productio
 -- --ignored --nocapture` reproduces it. The metrics above (`jobs.queue_wait`, `queue.wakeups`, `queue.listener_reconnects`) show the same
 in production.
 
+The claim is one statement of two branches merged in the same order (`priority, run_after, id`): queued jobs walk `jobs_claim_idx` and stop at the batch size,
+and running jobs locked more than 10 minutes ago (a dead worker's) come from the few running rows. A single `OR` over both made Postgres sort every
+runnable row of the kind (about 200 ms at 100k queued, about 3 ms now). A stale job is therefore reclaimed by the first claim after its lock
+turns 10 minutes old (the worker's 30 s poll is the bound once the loop is idle) and competes in normal order, ahead of newer jobs of its priority.
+
 ## Turning on the Datadog Agent
 
 The Agent is an opt-in compose profile, so a plain `docker compose up` needs no key:
