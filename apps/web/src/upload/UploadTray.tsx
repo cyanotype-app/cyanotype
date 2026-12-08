@@ -8,7 +8,7 @@ import { useUploads } from "./UploadProvider";
 import { orderItems, type UploadItem } from "./queue";
 import { useUploadStats } from "./useUploadStats";
 import { bytesLabel } from "../adminText";
-import { cancelAllPrompt, cancelLabel, countsLine, finishLine, needsCancelConfirm, progressLine, retryCanceledLabel, rowLabel, stallNotice, tabTitle, uploadingTitle } from "../uploadText";
+import { cancelAllPrompt, cancelLabel, countsLine, finishLine, needsCancelConfirm, progressLine, retryCanceledLabel, rowLabel, skippedNote, stallNotice, tabTitle, uploadingTitle, verifyLabel, verifyOneLabel } from "../uploadText";
 
 const small = "h-8 rounded-full px-3 text-[0.8125rem] font-medium text-muted hover:bg-surface hover:text-fg";
 
@@ -16,8 +16,8 @@ const barClass =
   "block w-full appearance-none overflow-hidden rounded-full bg-surface [&::-moz-progress-bar]:bg-accent [&::-webkit-progress-bar]:bg-surface [&::-webkit-progress-value]:bg-accent [&::-webkit-progress-value]:transition-[width] [&::-webkit-progress-value]:duration-300";
 
 /** One file. Memoized: items are copy-on-write, so with ~2,000 rows only the ones whose progress changed render again. */
-const Row = memo(function Row({ item: i, onRetry, onCancel }: { item: UploadItem; onRetry: (id: number) => void; onCancel: (id: number) => void }) {
-  const cancelable = i.status === "queued" || i.status === "hashing" || i.status === "checking" || i.status === "ready" || i.status === "uploading";
+const Row = memo(function Row({ item: i, onRetry, onCancel, onVerify }: { item: UploadItem; onRetry: (id: number) => void; onCancel: (id: number) => void; onVerify: (id: number) => void }) {
+  const cancelable = i.status === "queued" || i.status === "precheck" || i.status === "hashing" || i.status === "checking" || i.status === "ready" || i.status === "uploading";
   const running = i.status === "hashing" || i.status === "uploading";
   return (
     <li className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-4 py-2 text-[0.8125rem] last:border-b-0">
@@ -39,6 +39,11 @@ const Row = memo(function Row({ item: i, onRetry, onCancel }: { item: UploadItem
       {((i.status === "failed" && !i.block) || i.status === "canceled") && (
         <button type="button" className={small} onClick={() => onRetry(i.id)}>
           Retry
+        </button>
+      )}
+      {i.status === "known" && (
+        <button type="button" className={small} onClick={() => onVerify(i.id)} aria-label={verifyOneLabel(i.file.name)} title="Read this file and check its content">
+          Verify
         </button>
       )}
       {cancelable && (
@@ -101,6 +106,7 @@ export function UploadTray() {
   useTabTitle(summary.active, summary.progress);
   const retryOne = useCallback((id: number) => queue.retry(id), [queue]);
   const cancelOne = useCallback((id: number) => queue.cancel(id), [queue]);
+  const verifyOne = useCallback((id: number) => queue.verify(id), [queue]);
   useEffect(() => {
     if (!summary.active) setConfirming(false); // a prompt left over from a batch that ended must not greet the next one
   }, [summary.active]);
@@ -193,7 +199,7 @@ export function UploadTray() {
           </div>
         </div>
       )}
-      {(finish || (!summary.active && (summary.retryable > 0 || summary.canceled > 0))) && (
+      {(finish || summary.known > 0 || (!summary.active && (summary.retryable > 0 || summary.canceled > 0))) && (
         <div className="mx-4 mb-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
           <span className="min-w-40 flex-1 text-muted tabular-nums">{finish}</span>
           {summary.retryable > 0 && !summary.active && (
@@ -206,7 +212,15 @@ export function UploadTray() {
               {retryCanceledLabel(summary.canceled)}
             </button>
           )}
+          {summary.known > 0 && (
+            <button type="button" className="h-8 rounded-full bg-surface px-3 text-[0.8125rem] font-medium text-fg" onClick={() => queue.verifyKnown()}>
+              {verifyLabel(summary.known)}
+            </button>
+          )}
         </div>
+      )}
+      {summary.known > 0 && (
+        <p className="mx-4 mb-2 text-[0.8125rem] text-muted">{skippedNote}</p>
       )}
       {summary.blocked && (
         <div className="mx-4 mb-3 rounded-xl bg-surface p-3 text-sm" role="alert">
@@ -239,7 +253,7 @@ export function UploadTray() {
             className="m-0 min-h-0 list-none overflow-y-auto border-t border-line p-0"
           >
             {ordered.map((i) => (
-              <Row key={i.id} item={i} onRetry={retryOne} onCancel={cancelOne} />
+              <Row key={i.id} item={i} onRetry={retryOne} onCancel={cancelOne} onVerify={verifyOne} />
             ))}
           </motion.ul>
         )}

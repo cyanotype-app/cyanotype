@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { api } from "../api";
 import { hashFile } from "./hash";
+import { loadSkipKnown } from "./precheckPref";
 import { UploadQueue, summarize, type QueueDeps, type Summary, type UploadItem } from "./queue";
 
 interface UploadContextValue {
@@ -16,7 +17,7 @@ const UploadContext = createContext<UploadContextValue | null>(null);
  * between pages of the SPA, and a tab close is guarded while anything is in flight.
  */
 export function UploadProvider({ children, deps }: { children: ReactNode; deps?: QueueDeps }) {
-  const [queue] = useState(() => new UploadQueue(deps ?? { api, hash: hashFile, abortUpload: api.abortUpload }));
+  const [queue] = useState(() => new UploadQueue(deps ?? { api, hash: hashFile, abortUpload: api.abortUpload, precheckEnabled: loadSkipKnown }));
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
   const summary = useMemo(() => ({ ...summarize(items), elapsedMs: queue.elapsedMs() }), [queue, items]);
 

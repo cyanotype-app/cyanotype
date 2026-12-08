@@ -118,7 +118,7 @@ Every API key has a **scope**, and optionally an expiry (Settings > API keys, or
 
 | Scope | May do |
 |---|---|
-| `import` | Upload and see status: `/assets/check`, the upload parts, `/assets/complete`, `/assets/count`, `/assets/processing`, `/auth/me`. Cannot list, view, download, change or delete anything. |
+| `import` | Upload and see status: `/assets/check`, `/assets/check/known`, the upload parts, `/assets/complete`, `/assets/count`, `/assets/processing`, `/auth/me`. Cannot list, view, download, change or delete anything. |
 | `read` | Everything a `GET` reaches (library, search, downloads). Cannot upload or change anything. |
 | `full` | Everything a session can do except what is session-only: managing keys, two-factor authentication, sessions and the whole admin portal (those refuse every key). |
 
@@ -221,7 +221,8 @@ answers 501 to `PutBucketCors`), so the web UI sends each part **through the ass
    what the CLI uses and sees no change.
 2. With `proxy`, the response has the same shape, but each `parts[].url` is a same-origin path,
    `/assets/uploads/{upload_id}/parts/{n}` (the upload id is percent-encoded). The resume path honours
-   `transport` too, so `uploaded` is unchanged.
+   `transport` too, so `uploaded` is unchanged. (Before step 1 there can be a cheaper question, see "Skipping files that are
+   already there" below.)
 3. The browser `PUT`s each missing 16 MiB part (`File.slice`) to that URL with the session cookie or an API key,
    `Content-Length` set and the body being the raw bytes. The service checks the upload belongs to the caller
    (404 otherwise, same as unknown), `1 <= n <= n_parts`, and that `Content-Length` equals the expected size of
@@ -245,6 +246,55 @@ mrw, x3f, crw. Hidden and OS files (`.DS_Store`, `._*`, `Thumbs.db`, `__MACOSX`)
 errors, 408/429/5xx), shows per-file status and an overall summary in a tray that survives page navigation
 within the app, and asks for confirmation if you close the tab mid-upload. Closing it anyway is safe: opening the
 same files later resumes from the parts S3 already has.
+
+### Skipping files that are already there
+
+Reading a file to hash it is most of what an upload does, and re-running an upload of a folder that is mostly in the library would
+read every byte again. So before reading, the browser asks the server (`POST /assets/check/known`) whether your library already has
+a file with the **same name, the same size in bytes and the same modified date**. If all three match, the file is **not read**: it
+is marked "Already in library (not re-read)" in the tray, counted separately in the header ("412 already in library · 380 of them
+not re-read"), settles its share of the progress bar and sends nothing. Anything short of all three matching goes through the
+normal read and `POST /assets/check`.
+
+**The trade-off.** This trusts the match. A *different* file with an identical name, size and modified date would be skipped
+without being looked at. That is rare for photos (the date is to the millisecond), but possible, for instance after editing a file
+in place with a tool that keeps its date. To be sure:
+
+- **Verify** in the tray ("Verify 380 skipped files", or **Verify** on one row) reads the skipped files and runs the full check,
+  so a file that differs is uploaded. They then show as "Already in library" (confirmed by content) or "Added".
+- **Settings > Display > Uploads > "Skip files that match by name, size and date"** turns the shortcut off, in this browser
+  (default on). With it off, every file is read and checked as before this feature, and no pre-check request is made.
+
+**Exact match, as the server defines it.** All of these must hold:
+
+- **Name**: byte-for-byte equal to the stored original name, which is the name the first upload sent. No case folding and no
+  Unicode normalisation: `IMG_1.CR3` is not `img_1.cr3`, and a name that is the same text in a different Unicode form (an accent as
+  one character or as two) does not match. That only costs a read, the safe direction. Names over 1,024 bytes never match.
+- **Size**: equal to the stored size in bytes.
+- **Modified date**: equal to the stored `file_modified_at`, compared as stored (microseconds). Browsers give milliseconds
+  (`File.lastModified`), and some filesystems keep only 1 s or 2 s; the comparison never rounds, so a date one millisecond off is
+  not a match. A date finer than the column holds never matches. An asset stored without a modified date (the CLI leaves out
+  implausible ones) never matches, and the browser does not ask about files whose date is zero.
+- **Exactly one asset has that triple.** If two of your assets (live or in the trash) share the name, size and date, the triple does
+  not identify content, so the answer is "not known" and the hash decides.
+- **That asset is live.** It follows `POST /assets/check`, which treats a hash match as "already there" for any photo that is not in
+  the trash, whether hidden, archived, a stack member or the RAW half of a RAW + JPEG pair; those are skipped. A photo in the trash
+  is not skipped, because the full check revives it (re-uploading a trashed photo brings it back); a photo being permanently deleted
+  is not skipped either.
+
+The date stored is the one from the *first* upload of that content (a later upload of the same content under another name keeps the
+first name and date), so such a file is read and found a duplicate rather than skipped. Only your own library is searched, with the
+same key scope as `/assets/check` (`import` or `full`); the answer says nothing about anyone else's files.
+
+The request takes at most 200 files (400 beyond that; the body is limited to 512 KiB); the browser sends 20 for the first request so
+the first reads start at once, then up to 100, one request at a time and ahead of the reads, in the order files were added. It is an
+optimisation and never fails an upload: a network error, a 429 or a malformed answer sends that batch through the normal path
+silently, three failures in a row stop it, and a 404 (a server without this endpoint) stops it for the rest of the session. Cancel
+works on files being asked about. **Google Takeout imports never use it**: their check call carries each photo's sidecar metadata and
+album, which a photo already in the library still needs applied (see below).
+
+`cyanotype import` does not use this endpoint: it keeps a local `(path, size, mtime) -> sha256` cache (see "Resuming and
+re-running"), which already avoids re-reading, and still sends one `check` per file.
 
 **Memory bound.** A part is buffered in the assets service before `UploadPart` (a replayable body the SDK can
 sign and retry; streaming a non-replayable body to S3 is awkward over plain http). A process-wide semaphore

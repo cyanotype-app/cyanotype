@@ -45,6 +45,9 @@ mod integrity;
 mod integrity_tests;
 #[cfg(test)]
 mod key_scope_tests;
+mod known;
+#[cfg(test)]
+mod known_tests;
 #[cfg(test)]
 mod limits_tests;
 mod map;
@@ -152,6 +155,10 @@ fn routes_with(share_state: share_public::ShareState) -> Router<AppState> {
         .merge(shares::routes())
         .merge(share_public::routes(share_state))
         .route("/assets/check", post(check))
+        .route(
+            "/assets/check/known",
+            post(known::known).layer(DefaultBodyLimit::max(known::BODY_LIMIT)),
+        )
         .route("/assets/complete", post(complete))
         .route(
             "/assets/takeout/plan",
