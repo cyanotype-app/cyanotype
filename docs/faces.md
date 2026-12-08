@@ -447,7 +447,7 @@ recipe's decode (`handlers::decode_for_recipe`), a second code path to keep righ
 
 ### Where it is recorded, and what flipping the setting does
 
-Not a new model version: `face_scans` gets `small_version`, `small_faces` and `small_note` (NULL: not done; a note: it did not look, and why), and `faces` gets `small` (true for a face the pass found or gave a fingerprint to). Migration 0040 only adds columns.
+Not a new model version: `face_scans` gets `small_version`, `small_faces` and `small_note` (NULL: not done; a note: it did not look, and why), and `faces` gets `small` (true for a face the pass found or gave a fingerprint to). Migration 0041 only adds columns.
 That choice is the one that keeps the rest right:
 
 - **A bump of `VERSION` or a new model would rescan every photo with the normal pass** (and delete the previous model's rows when it finished). Here the normal scan is untouched, so **switching the setting on or off never rescans a preview**.
