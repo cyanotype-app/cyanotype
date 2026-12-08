@@ -799,6 +799,357 @@ async fn a_group_next_to_one_known_person_joins_them_instead_of_making_a_duplica
     t.teardown().await;
 }
 
+// ---- one person, one face per photo -----------------------------------------------------------------------------------------
+
+/// A face of `who` that is clearly her but looser than a `shot`: about 0.7 alike to one (above every model's assign threshold), so next
+/// to a `shot` of the same photo it is the less similar of two candidates.
+fn loose(who: &[f32], seed: u64) -> Vec<f32> {
+    let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+    let noise = unit((0..who.len()).map(|_| r.next()).collect());
+    unit(who.iter().zip(&noise).map(|(a, n)| a + 0.8 * n).collect())
+}
+
+/// A named person with three photos of `who` that the owner put in (`user`).
+async fn known(pool: &PgPool, owner: Uuid, who: &[f32], seed: u64) -> Uuid {
+    let p = person(pool, owner, Some("Person K")).await;
+    for f in photos_of(pool, owner, who, 3, seed).await {
+        put(pool, f, p, "user").await;
+    }
+    p
+}
+
+/// A photo with a face for each of `es`, returning the asset and the faces in order.
+async fn photo_of_many(pool: &PgPool, owner: Uuid, es: Vec<Vec<f32>>) -> (Uuid, Vec<Uuid>) {
+    let a = asset(pool, owner).await;
+    let boxes = [B1, B2, [0.3, 0.6, 0.2, 0.2]];
+    let new: Vec<NewFace> = es.into_iter().enumerate().map(|(i, e)| nf(boxes[i], Some(e))).collect();
+    store(pool, a, &new).await;
+    let mut out = Vec::new();
+    for i in 0..new.len() {
+        out.push(face_of(pool, a, i as i16).await);
+    }
+    (a, out)
+}
+
+async fn in_photo(pool: &PgPool, asset: Uuid, person: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM faces WHERE asset_id = $1 AND person_id = $2")
+        .bind(asset)
+        .bind(person)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_face_never_joins_a_person_who_has_another_face_in_its_photo_and_of_two_candidates_the_closer_joins() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let alpha = identity(110);
+    let p = known(&t.pool, owner, &alpha, 1).await;
+    // A photo where she already is (put by the worker, as it would be): a second face just like her stays out.
+    let (x, xf) = photo_of_many(&t.pool, owner, vec![shot(&alpha, 900), shot(&alpha, 901)]).await;
+    put(&t.pool, xf[0], p, "auto").await;
+    // A photo with two candidates of hers: the closer joins, the looser one waits.
+    let (y, yf) = photo_of_many(&t.pool, owner, vec![loose(&alpha, 902), shot(&alpha, 903)]).await;
+    // And an ordinary new photo of her still joins.
+    let (_, ok) = photo_with(&t.pool, owner, shot(&alpha, 904)).await;
+
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!((r.assigned, r.repaired), (2, 0));
+    assert_eq!(
+        who(&t.pool, xf[1]).await.0,
+        None,
+        "she already has a face in this photo"
+    );
+    assert_eq!(
+        who(&t.pool, yf[1]).await,
+        (Some(p), "auto".to_string()),
+        "the closer one"
+    );
+    assert_eq!(who(&t.pool, yf[0]).await.0, None, "the looser one waits");
+    assert_eq!(who(&t.pool, ok).await.0, Some(p));
+    // The loose one does not join at a later run either: she has a face in its photo now.
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!((r.assigned, r.grouped, r.repaired), (0, 0, 0));
+    for (a, n) in [(x, 1), (y, 1)] {
+        assert_eq!(in_photo(&t.pool, a, p).await, n);
+    }
+    t.teardown().await;
+}
+
+/// Three faces of her at an angle: each too far from any single known face to join alone, alike among themselves, near the centre as a
+/// group (see `a_group_next_to_one_known_person_joins_them_instead_of_making_a_duplicate`).
+fn angled(alpha: &[f32], tilt: &[f32], by: f32, s: u64) -> Vec<f32> {
+    shot(&unit(alpha.iter().zip(tilt).map(|(a, t)| a + by * t).collect()), s)
+}
+
+fn tilt(seed: u64) -> Vec<f32> {
+    let mut r = Rng(seed);
+    unit((0..DIM).map(|_| r.next()).collect())
+}
+
+#[tokio::test]
+async fn a_group_joining_a_person_leaves_out_the_faces_of_photos_she_is_already_in() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let alpha = identity(120);
+    let p = known(&t.pool, owner, &alpha, 1).await;
+    let tl = tilt(121);
+    // One of the three tilted photos is also a photo where she is already (a plain face of hers beside the tilted one).
+    let (x, xf) = photo_of_many(&t.pool, owner, vec![angled(&alpha, &tl, 1.3, 1), shot(&alpha, 950)]).await;
+    put(&t.pool, xf[1], p, "auto").await;
+    let a = photo_with(&t.pool, owner, angled(&alpha, &tl, 1.3, 2)).await.1;
+    let b = photo_with(&t.pool, owner, angled(&alpha, &tl, 1.3, 3)).await.1;
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!((r.created, r.assigned + r.grouped), (0, 2), "{r:?}");
+    assert_eq!(who(&t.pool, xf[0]).await.0, None);
+    for f in [a, b] {
+        assert_eq!(who(&t.pool, f).await, (Some(p), "auto".to_string()));
+    }
+    assert_eq!(in_photo(&t.pool, x, p).await, 1);
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn two_groups_that_share_a_photo_do_not_both_put_a_face_of_it_in_the_same_person() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let alpha = identity(130);
+    let p = known(&t.pool, owner, &alpha, 1).await;
+    let (t1, t2) = (tilt(131), tilt(132));
+    // One photo holds a face of each of two groups (each at its own angle); the second face is the more tilted one, so the first is the closer to her.
+    let (x, xf) = photo_of_many(
+        &t.pool,
+        owner,
+        vec![angled(&alpha, &t1, 1.1, 1), angled(&alpha, &t2, 1.3, 2)],
+    )
+    .await;
+    let g1 = [
+        photo_with(&t.pool, owner, angled(&alpha, &t1, 1.1, 3)).await.1,
+        photo_with(&t.pool, owner, angled(&alpha, &t1, 1.1, 4)).await.1,
+    ];
+    let g2 = [
+        photo_with(&t.pool, owner, angled(&alpha, &t2, 1.1, 5)).await.1,
+        photo_with(&t.pool, owner, angled(&alpha, &t2, 1.1, 6)).await.1,
+    ];
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!((r.created, r.assigned + r.grouped), (0, 5), "{r:?}");
+    assert_eq!(in_photo(&t.pool, x, p).await, 1);
+    assert_eq!(
+        who(&t.pool, xf[0]).await.0,
+        Some(p),
+        "the milder angle is closer to her"
+    );
+    assert_eq!(who(&t.pool, xf[1]).await.0, None);
+    for f in g1.iter().chain(&g2) {
+        assert_eq!(who(&t.pool, *f).await.0, Some(p));
+    }
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn suggestions_and_pending_counts_skip_faces_of_photos_the_person_is_already_in() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let alpha = identity(140);
+    let p = known(&t.pool, owner, &alpha, 1).await;
+    let (_, ok) = photo_with(&t.pool, owner, shot(&alpha, 960)).await;
+    // The same look in a photo where she already is (set by the owner or the worker alike).
+    let (_, tw) = photo_of_many(&t.pool, owner, vec![shot(&alpha, 961), shot(&alpha, 962)]).await;
+    put(&t.pool, tw[0], p, "user").await;
+
+    let s = people::suggestions(&t.pool, &faces::SFACE, owner, p, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(s.iter().map(|s| s.face_id).collect::<Vec<_>>(), vec![ok]);
+    let c = people::pending_counts(&t.pool, &faces::SFACE, owner, None, false)
+        .await
+        .unwrap();
+    assert_eq!(c.get(&p), Some(&1));
+    let c = people::pending_counts(&t.pool, &faces::SFACE, owner, Some(p), false)
+        .await
+        .unwrap();
+    assert_eq!(c.get(&p), Some(&1));
+    // Someone else's person in that photo does not hide it.
+    let q = person(&t.pool, owner, Some("Person L")).await;
+    let qs = photos_of(&t.pool, owner, &identity(141), 3, 3).await;
+    for f in &qs {
+        put(&t.pool, *f, q, "user").await;
+    }
+    let (_, other) = photo_of_many(&t.pool, owner, vec![shot(&identity(141), 970), shot(&alpha, 971)]).await;
+    put(&t.pool, other[0], q, "user").await;
+    let s = people::suggestions(&t.pool, &faces::SFACE, owner, p, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(s.len(), 2);
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn two_automatic_faces_of_one_person_in_one_photo_are_repaired_to_the_closer_one_without_a_rejection() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let alpha = identity(150);
+    let p = known(&t.pool, owner, &alpha, 1).await;
+    let (x, xf) = photo_of_many(&t.pool, owner, vec![loose(&alpha, 980), shot(&alpha, 981)]).await;
+    put(&t.pool, xf[0], p, "auto").await;
+    put(&t.pool, xf[1], p, "auto").await;
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!(r.repaired, 1);
+    assert_eq!(
+        who(&t.pool, xf[1]).await,
+        (Some(p), "auto".to_string()),
+        "the one closer to the rest of her"
+    );
+    assert_eq!(who(&t.pool, xf[0]).await.0, None);
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM face_rejections").await, 0);
+    assert_eq!(in_photo(&t.pool, x, p).await, 1);
+    // It does not come back, and nothing is repaired twice.
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!((r.repaired, r.assigned, r.grouped), (0, 0, 0));
+    assert_eq!(who(&t.pool, xf[0]).await.0, None);
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn a_face_the_owner_put_in_a_person_stays_and_the_automatic_twin_in_its_photo_goes() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let alpha = identity(160);
+    let p = known(&t.pool, owner, &alpha, 1).await;
+    // The owner chose the looser face; the closer one was the worker's. The owner's stays.
+    let (x, xf) = photo_of_many(&t.pool, owner, vec![loose(&alpha, 990), shot(&alpha, 991)]).await;
+    put(&t.pool, xf[0], p, "user").await;
+    put(&t.pool, xf[1], p, "auto").await;
+    // Two automatic ones and an owner's: both automatic ones go.
+    let (z, zf) = photo_of_many(
+        &t.pool,
+        owner,
+        vec![shot(&alpha, 992), shot(&alpha, 993), loose(&alpha, 994)],
+    )
+    .await;
+    put(&t.pool, zf[0], p, "auto").await;
+    put(&t.pool, zf[1], p, "auto").await;
+    put(&t.pool, zf[2], p, "user").await;
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!(r.repaired, 3);
+    assert_eq!(who(&t.pool, xf[0]).await, (Some(p), "user".to_string()));
+    assert_eq!(who(&t.pool, xf[1]).await.0, None);
+    assert_eq!(who(&t.pool, zf[2]).await, (Some(p), "user".to_string()));
+    assert_eq!((who(&t.pool, zf[0]).await.0, who(&t.pool, zf[1]).await.0), (None, None));
+    assert_eq!((in_photo(&t.pool, x, p).await, in_photo(&t.pool, z, p).await), (1, 1));
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM face_rejections").await, 0);
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn two_faces_in_one_photo_that_the_owner_put_in_one_person_are_left_alone() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let alpha = identity(170);
+    let p = known(&t.pool, owner, &alpha, 1).await;
+    // A mirror: the owner says both are her.
+    let (x, xf) = photo_of_many(&t.pool, owner, vec![shot(&alpha, 1000), loose(&alpha, 1001)]).await;
+    put(&t.pool, xf[0], p, "user").await;
+    put(&t.pool, xf[1], p, "user").await;
+    let (_, third) = photo_of_many(
+        &t.pool,
+        owner,
+        vec![shot(&alpha, 1002), shot(&alpha, 1003), shot(&alpha, 1004)],
+    )
+    .await;
+    let r = people::run(&t.pool, owner, &faces::SFACE).await.unwrap();
+    assert_eq!(r.repaired, 0);
+    assert_eq!(r.assigned, 1, "one face of the three-face photo, not all of them");
+    assert_eq!(in_photo(&t.pool, x, p).await, 2);
+    assert_eq!(who(&t.pool, xf[0]).await, (Some(p), "user".to_string()));
+    assert_eq!(who(&t.pool, xf[1]).await, (Some(p), "user".to_string()));
+    let mut joined = 0;
+    for f in &third {
+        joined += i32::from(who(&t.pool, *f).await.0 == Some(p));
+    }
+    assert_eq!(joined, 1);
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn one_face_per_photo_holds_for_every_recognizer() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    for m in faces::MODELS {
+        let alpha = identity_in(180, m.dim);
+        let mk = |seed: u64, noise: f32| {
+            let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            let n = unit((0..m.dim).map(|_| r.next()).collect());
+            unit(alpha.iter().zip(&n).map(|(a, n)| a + noise * n).collect())
+        };
+        let put_photo = |es: Vec<Vec<f32>>| {
+            let pool = t.pool.clone();
+            async move {
+                let a = asset(&pool, owner).await;
+                let new: Vec<NewFace> = es
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| nf([0.1 + 0.25 * i as f32, 0.1, 0.2, 0.2], Some(e)))
+                    .collect();
+                assert!(faces::store(&pool, a, m.name, VERSION, &new).await.unwrap());
+                let ids: Vec<Uuid> =
+                    sqlx::query_scalar("SELECT id FROM faces WHERE asset_id = $1 AND model = $2 ORDER BY idx")
+                        .bind(a)
+                        .bind(m.name)
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                (a, ids)
+            }
+        };
+        let p = person(&t.pool, owner, Some("Person M")).await;
+        for i in 0..3 {
+            let (_, f) = put_photo(vec![mk(10 + i, 0.4)]).await;
+            put(&t.pool, f[0], p, "user").await;
+        }
+        // A repair (two automatic ones; the closer stays), a join that is refused (she is in the photo) and a join that is taken.
+        let (rx, rf) = put_photo(vec![mk(20, 0.8), mk(21, 0.4)]).await;
+        put(&t.pool, rf[0], p, "auto").await;
+        put(&t.pool, rf[1], p, "auto").await;
+        let (jx, jf) = put_photo(vec![mk(22, 0.4), mk(23, 0.4)]).await;
+        put(&t.pool, jf[0], p, "auto").await;
+        let (_, ok) = put_photo(vec![mk(24, 0.4)]).await;
+        let r = people::run(&t.pool, owner, m).await.unwrap();
+        let name = m.name;
+        assert_eq!((r.repaired, r.assigned), (1, 1), "{name}: {r:?}");
+        assert_eq!(who(&t.pool, rf[1]).await.0, Some(p), "{name}");
+        assert_eq!(who(&t.pool, rf[0]).await.0, None, "{name}");
+        assert_eq!(who(&t.pool, jf[1]).await.0, None, "{name}");
+        assert_eq!(who(&t.pool, ok[0]).await.0, Some(p), "{name}");
+        assert_eq!(
+            (in_photo(&t.pool, rx, p).await, in_photo(&t.pool, jx, p).await),
+            (1, 1),
+            "{name}"
+        );
+        // A photo where she is is out of the suggestions and the counts, in this model's queries.
+        let (_, s) = put_photo(vec![mk(25, 0.4)]).await;
+        let (_, tw) = put_photo(vec![mk(26, 0.4), mk(27, 0.4)]).await;
+        put(&t.pool, tw[0], p, "user").await;
+        let sug = people::suggestions(&t.pool, m, owner, p, false, 10).await.unwrap();
+        assert_eq!(sug.iter().map(|s| s.face_id).collect::<Vec<_>>(), vec![s[0]], "{name}");
+        let c = people::pending_counts(&t.pool, m, owner, None, false).await.unwrap();
+        assert_eq!(c.get(&p), Some(&1), "{name}");
+        // The next model's faces are another model's: start from nobody.
+        sqlx::query("UPDATE faces SET person_id = NULL WHERE owner_id = $1")
+            .bind(owner)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM people WHERE owner_id = $1")
+            .bind(owner)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+    }
+    t.teardown().await;
+}
+
 // ---- the queue of runs ------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1097,6 +1448,69 @@ async fn the_nearest_neighbour_queries_use_the_models_index() {
         .await
         .unwrap();
         assert!(plan.iter().any(|l| l.contains(m.index_name)), "{model}: {plan:#?}");
+    }
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn the_suggestion_and_pending_queries_still_use_the_models_index_with_the_one_face_per_photo_check() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    photo_with(&t.pool, owner, shot(&identity(81), 1)).await;
+    for m in faces::MODELS {
+        let c = cyanotype_core::embeddings::pg_literal(&identity_in(81, m.dim));
+        let mut tx = t.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // On a table this small the planner prefers the owner indexes and a sort; without them (dropped in this transaction
+        // only) it shows the plan that matters on a big library: the nearest-neighbour step is the model's HNSW index.
+        sqlx::query("DROP INDEX faces_ungrouped_idx, faces_owner_idx")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let sug: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {}", people::suggestions_sql(m)))
+            .bind(&c)
+            .bind(owner)
+            .bind(0.4f64)
+            .bind(false)
+            .bind(Uuid::new_v4())
+            .bind(10i64)
+            .persistent(false)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let pend: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {}", people::pending_counts_sql(m)))
+            .bind(owner)
+            .bind(0.4f64)
+            .bind(false)
+            .bind(None::<Uuid>)
+            .persistent(false)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        for (what, plan) in [("suggestions", &sug), ("pending", &pend)] {
+            assert!(
+                plan.iter().any(|l| l.contains(m.index_name)),
+                "{} {what}: {plan:#?}",
+                m.name
+            );
+            // The per-photo check is an index lookup, never a scan of every face.
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains("Index Scan") && l.contains("on faces o")),
+                "{} {what}: {plan:#?}",
+                m.name
+            );
+        }
+        if m.name == faces::SFACE.name {
+            eprintln!(
+                "PLAN suggestions:\n{}\nPLAN pending:\n{}",
+                sug.join("\n"),
+                pend.join("\n")
+            );
+        }
     }
     t.teardown().await;
 }
