@@ -2019,6 +2019,9 @@ export const api = {
   putPart,
   completeUpload: (uploadId: string, parts: DonePart[]) =>
     request<{ asset_id: string }>("/assets/complete", json({ upload_id: uploadId, parts })),
+  /** Give up an unfinished upload (an `upload_id` from `checkUpload`): its stored parts and reserved bytes are released. 404 once it is gone (aborted, completed, unknown). */
+  abortUpload: (uploadId: string) =>
+    request<void>(`/assets/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE" }),
 };
 
 /**

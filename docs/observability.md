@@ -138,6 +138,7 @@ configuration in Datadog (distributions would need percentile aggregation enable
 | `cyanotype.usage.bytes` | gauge | `kind` (`originals`, `trash`, `derived`) | Server totals of what accounts store, sampled at each reconcile. |
 | `cyanotype.usage.photos` | gauge | | Photos in all libraries, at the same time. |
 | `cyanotype.uploads.refused` | count | `reason` (`quota_exceeded`, `daily_cap_exceeded`, `file_too_large`, `file_exceeds_daily_cap`, `larger_than_declared`) | Uploads an account's limits refused (docs/admin.md, "Limits"). A steady trickle is people at their limits; a burst from one client is worth a look. |
+| `cyanotype.uploads.aborted` | count | `source` (`client`: `DELETE /assets/uploads/{id}`, a cancel in the web tray) | Unfinished uploads given up by their owner. Cancelling a big batch is a burst of these. |
 | `cyanotype.uploads.completed` / `.bytes` | count | `family` | Uploads completed (browser and CLI) and their bytes. |
 | `cyanotype.uploads.parts` | count | `outcome` (`ok`, `timeout` = HTTP 408, `error`), `reason` on failures (`client_aborted` = the body broke mid-part, `body_too_short`, `timeout`, `storage_error`, `other`) | Proxied (browser) part uploads. A failed part is also logged at warn (`part upload failed`: `upload_id`, `part`, `reason`, `bytes_received`, `bytes_expected`, `elapsed_ms`; never the file name, owner or a URL). |
 | `cyanotype.uploads.part_latency_ms` | histogram | | Time to receive a part from the browser and relay it to the bucket (successful parts). |

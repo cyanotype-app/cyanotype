@@ -199,7 +199,9 @@ fit. Re-uploading content that is in the trash revives it and adds nothing to wh
 **Concurrent uploads.** Creation runs under a per-account advisory lock, and what an account has declared but not finished yet
 (its `uploads` rows, at their declared size) is *reserved* against the quota and the daily cap, so uploads racing each other
 cannot each fit while together passing a limit (a test fires twelve at once against a quota that fits three). A reservation
-lasts while the upload shows signs of life; one idle for 24 hours stops counting (the janitor aborts it after 7 days).
+lasts while the upload shows signs of life; one idle for 24 hours stops counting (the janitor aborts it after 7 days). A file
+cancelled in the web upload tray gives its reservation up at once: the browser calls `DELETE /assets/uploads/{id}` (see
+`docs/import.md`, "Browser upload"), which aborts the upload and deletes its row.
 
 **Parts must match what was declared.** The size an upload may have is what it declared and had checked. The proxy
 (`PUT /assets/uploads/{id}/parts/{n}`) accepts only a part of exactly the layout's length, so it cannot exceed it. Presigned
@@ -216,7 +218,7 @@ resume, and "Try again" queues them again. A single file over the largest-file l
 `cyanotype import` does the same (see `docs/import.md`).
 
 Metric: `cyanotype.uploads.refused{reason}` counts refusals (`quota_exceeded`, `daily_cap_exceeded`, `file_too_large`,
-`file_exceeds_daily_cap`, `larger_than_declared`).
+`file_exceeds_daily_cap`, `larger_than_declared`); `cyanotype.uploads.aborted{source=client}` counts uploads given up through the API.
 
 ## Account actions
 
