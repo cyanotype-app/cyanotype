@@ -275,7 +275,8 @@ Datadog:
 - **Face recognition** (`faces` in the same response; read only, nothing here changes a setting): whether People is on, the active recognizer (its plain
   name, `FACES_RECOGNIZER` value, database model id, fingerprint size, licence and the memory it takes in the worker), whether its weights are in place on
   the worker, how far the library has been scanned by that model (the same counts as `/assets/processing`, for everyone's photos, with a bar), the settings
-  in effect (`FACES_ENABLED`, `FACES_RECOGNIZER`, `FACES_ACCEPT_INSIGHTFACE_LICENSE` as this service reads them; `WORKER_FACES_THREADS` and the
+  in effect (`FACES_ENABLED`, `FACES_RECOGNIZER`, `FACES_ACCEPT_INSIGHTFACE_LICENSE` as this service reads them, `FACES_SMALL_FACES` as the worker reports it, with its own
+  progress line and bar while it is on: photos searched of those scanned, faces added, photos skipped because they were edited or have no more pixels than the preview needs; `WORKER_FACES_THREADS` and the
   worker's memory limit as the worker reports them: the limit is read from its cgroup, and left out when there is none), and **the worker's last trouble getting the
   model** (a failed download of an opt-in recognizer, with its time: the worker adds a `faces` part to its once-a-minute `worker:<host>` row, and clears the error when
   the model loads). A warning shows when the worker and this service disagree about the recognizer (they were not recreated together). The response holds no

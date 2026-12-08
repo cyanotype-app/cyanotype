@@ -16,6 +16,7 @@ is stored, the People routes of the API answer `404` as if they did not exist an
 - [Privacy](#privacy)
 - [Models, licences and provenance](#models-licences-and-provenance)
 - [Better recognizers, opt in](#better-recognizers-opt-in)
+- [Small faces, opt in](#small-faces-opt-in)
 - [Bake-off](#bake-off)
 - [Settings](#settings)
 - [Cost: time and memory](#cost-time-and-memory)
@@ -30,12 +31,13 @@ is stored, the People routes of the API answer `404` as if they did not exist an
 2. The job runs in a loop of its own, after everything else: it takes a job only when no thumbnail, metadata, embed, text or other
    foreground job is runnable, and it shares the embed loop's one-at-a-time permit, so the search model, the text model and the face models never
    work at the same moment. The models load on the first job and are dropped after five quiet minutes, like the others.
-3. It reads the photo's **preview** (`preview.webp`, at most 1440 px on the long edge), never the original, so there is no large decode
+3. It reads the photo's **preview** (`preview.webp`, at most 1440 px on the long edge), never the original (unless the opt-in `FACES_SMALL_FACES` pass below is on), so there is no large decode
    and nothing to refuse for memory. While it runs it holds 96 MB of the worker's byte budget (`WORKER_MEMORY_BUDGET_MB`; 296 MB with the opt-in ResNet-50, see "Cost: time and memory").
 4. YuNet finds the faces and five landmarks each (eyes, nose, mouth corners). Each face that is at least 32 px (shorter side of its box,
    in the preview) is aligned to the 112 x 112 ArcFace template (a similarity transform of its landmarks; code and unit tests in
    `crates/cyanotype-faces/src/align.rs`) and the recognizer (SFace unless `FACES_RECOGNIZER` says otherwise) turns the crop into a unit-length
-   fingerprint (128 dimensions; 512 for the opt-in ArcFace networks). Smaller faces are stored without one (a guess at 20 px would only join strangers).
+   fingerprint (128 dimensions; 512 for the opt-in ArcFace networks). Smaller faces are stored without one (a guess at 20 px would only join strangers). With the opt-in
+   `FACES_SMALL_FACES=1` a later, lowest-priority pass reads the original for the faces this step cannot fingerprint, see "Small faces, opt in".
 5. The result replaces the photo's rows for this model in one transaction (`faces`) and records that the photo was scanned, also when it has no
    faces (`face_scans`), so running the job again never duplicates a face. What the owner decided about the photo's earlier faces (their person,
    rejections, a chosen cover) is carried over to the new ones, see below.
@@ -45,9 +47,9 @@ is stored, the People routes of the API answer `404` as if they did not exist an
 For people it is, with one limit worth knowing. A face has to be at least 32 px in the *preview* to get a fingerprint, and the preview is 1440 px
 on its long edge: a face needs a shorter side of about 2.2 % of the photo's long edge. Smaller faces (people far away, big crowds) are found
 without a fingerprint or missed. A pass over the original (a 24 MP decode is 100 MB or more, and the budget is 640 MB shared with thumbnails)
-would reach smaller faces and was not worth the memory risk for a first version; a face that small is also the one the recognizer is least sure
+would reach smaller faces and was not worth the memory risk for a first version (the opt-in below does it with a known bound); a face that small is also the one the recognizer is least sure
 about (the table below). If the People
-page needs it, the way is a second, optional job that decodes the original in strips, not a bigger preview.
+page needs it, the way is a second, optional pass that decodes the original in reduced form and searches it in tiles, not a bigger preview: that is `FACES_SMALL_FACES=1`, see "Small faces, opt in".
 
 ## People: grouping, naming and fixing
 
@@ -88,7 +90,7 @@ new version of the model), then by box overlap (IoU at least 0.5: a face without
 Only faces somebody decided about take part (a person, a rejection, a cover, "Not a face"), so an undecided row of the same model never takes a new face from the row that holds the decision. The new face takes over the person and who decided, the rejections and being a cover. After a rotate or crop
 the photo's scan is forgotten, and the faces the owner decided about wait, unread (every reader asks for a photo with a scan), until the new scan finds
 them again. A face marked "Not a face" (below) is carried over the same way. Faces of another model keep their rows until the sweep prunes them, but give up what moved on, so a person is counted once, and their scan record of the photo goes (nothing reads their rows any more, and
-a switch back before the library is covered scans the photo again instead of finding a record and pruning the rows that hold the decisions). Tests:
+a switch back before the library is covered scans the photo again instead of finding a record and pruning the rows that hold the decisions). A face the small-face pass found that the owner decided about is kept across a rescan, see "Small faces, opt in". Tests:
 `crates/cyanotype-core/tests/people.rs` and the faces job test in `apps/worker/src/faces.rs`.
 
 ### How the thresholds were chosen
@@ -420,6 +422,194 @@ counts, every face's person and who put it there (`user` stays `user`), "not thi
 
 Not verified: a real library, with real faces and real names, through a real switch and back. The transition was tested with the grouping code and the three networks on public photos and with synthetic fingerprints, not in a running deployment.
 
+## Small faces, opt in
+
+`FACES_SMALL_FACES=1` (worker and assets service, default `0`; `1`, `true`, `yes`, `on` or `0`, `false`, `no`, `off`; anything else stops both services at start, like `FACES_RECOGNIZER`) makes the worker look for faces that are
+too small for the preview. It is a **second pass over the original**, after the normal `faces` job of the photo and behind everything else; with it off nothing here runs, and nothing was added to a photo.
+
+### What it does
+
+1. When no `faces` job can be claimed (and no foreground job is runnable), the faces loop, under the same one-at-a-time permit as every model, takes the next photo whose scan has not been through
+   the pass (`face_scans.small_version` is not `SMALL_VERSION`; there is no queue: that query is the backfill, the switch-on and the catch-up after a lost result at once). A photo is looked at once.
+2. It does **not** read the preview. It downloads the original and decodes it into a *working picture*: upright, reduced by the largest step the decoder can do without ever holding the full-size picture, **at most 4096 px on the long
+   edge and 12.6 MP** (36 MB of RGB). Per format, below. Photos whose long edge is under 2160 px (1.5 times the preview) are not read at all: the preview already has most of their pixels.
+3. The detector (the same YuNet, the same score threshold 0.7) runs over the working picture in **overlapping tiles of 960 x 960 px** (192 px shared), never over more than one tile, so its input tensor is the same 11 MB whatever the photo's size. A
+   box that touches a tile's inner edge is cut and dropped (the overlap guarantees that another tile holds the whole face, up to 192 px), the rest are merged by non-maximum suppression in the working picture's coordinates.
+4. The result is compared with the faces the preview pass stored (`cyanotype_faces::tiles::plan_merge`): a box that overlaps a stored face (IoU at least 0.3, or mostly inside it) **is that face**. A stored face that has a fingerprint is left as it is.
+   A stored face **without** one (it was under 32 px in the preview) gets the new box, landmarks and fingerprint **in its own row**, so its person, rejections, cover and "Not a face" stay with it. A box that matches nothing is **added** as a new face, but only
+   if it scores at least 0.8 (the preview pass keeps 0.7: native pixels show more texture to be fooled by) and can be fingerprinted. Nothing is ever replaced or removed, and the total stays at the 64 faces a photo is capped at.
+5. **The minimum size is in the pixels the fingerprint is made from.** A face must be at least 32 px on its shorter side *in the working picture* (`TileConfig::min_face_px`), and the 112 x 112 crop is warped from the working picture itself, not from the
+   preview: a face that is 20 px in the preview is 42 px in a 3000 px working picture of a 6000 px photo. Nothing gets a fingerprint from fewer pixels than the preview pass needs.
+6. Coordinates are fractions of the picture, as everywhere else: the working picture is the same upright picture as the preview at another size, so fractions of one are fractions of the other (tests: `the_working_picture_is_upright_like_the_preview`, and the end-to-end test below).
+
+**Edited photos are skipped, with a note.** A rotate, straighten or crop makes the preview a rendition of the *edited* picture, so a face found on the original would have to be carried through the same steps (turn, straighten with its zoom, crop), which is the
+recipe's decode (`handlers::decode_for_recipe`), a second code path to keep right. The pass records `small_note = 'edited: ...'` and leaves such photos to the preview pass. (The "edited copy" JPEG, up to 4096 px, would be a usable source; not done.)
+
+### Where it is recorded, and what flipping the setting does
+
+Not a new model version: `face_scans` gets `small_version`, `small_faces` and `small_note` (NULL: not done; a note: it did not look, and why), and `faces` gets `small` (true for a face the pass found or gave a fingerprint to). Migration 0040 only adds columns.
+That choice is the one that keeps the rest right:
+
+- **A bump of `VERSION` or a new model would rescan every photo with the normal pass** (and delete the previous model's rows when it finished). Here the normal scan is untouched, so **switching the setting on or off never rescans a preview**.
+- `faces::store` (a normal scan: a new model, a new `VERSION`, a rotate or crop) replaces *all* the photo's faces of the model, the small ones too, carries the owner's decisions to the new faces by fingerprint or box as it always did, and **clears the photo's `small_version`**, because the faces the
+  pass added to are gone: the pass then runs again for that photo. A face the owner decided about (a person, a rejection, a cover, "Not a face") that the pass had found and the new preview scan does not find again **is not dropped**: it stays as a face of the new model, at the same place, without a fingerprint and with its decisions
+  (`Earlier::keep_small`), and the pass gives it its fingerprint in the same row (a model switch must not cost anyone what they said about a small face). After a rotate or crop the place is the old picture's, so that is the one case where such a face is not kept (`forget_and_requeue` clears the mark).
+- `store_small` only writes if the photo still has the scan it started from, no recipe and is not being deleted; otherwise it writes nothing and the photo is simply visited again.
+- **Switching on** on a scanned library: the pass visits every scanned photo, in the background. **Switching off**: nothing new is read; what was found stays, and People keeps working with it. A normal rescan removes them from the photos it rescans.
+- To **remove** what it found (only the faces nobody decided about; the rest were put in a person, rejected or marked by the owner and stay):
+
+  ```sql
+  BEGIN;
+  DELETE FROM faces f WHERE f.small AND f.person_id IS NULL AND NOT f.not_face
+    AND NOT EXISTS (SELECT 1 FROM face_rejections r WHERE r.face_id = f.id)
+    AND NOT EXISTS (SELECT 1 FROM people p WHERE p.cover_face_id = f.id);
+  UPDATE faces SET small = false WHERE small;
+  UPDATE face_scans SET small_version = NULL, small_faces = NULL, small_note = NULL;
+  COMMIT;
+  ```
+
+  (A stored face that the pass had given a fingerprint is deleted with it, box and all, until the next normal scan of that photo; unnamed people left empty are removed by the next grouping run.) With the setting still on the pass would visit the photos again: switch it off first.
+  `cyanotype faces delete` removes everything, as before.
+
+### Memory: a known bound, reserved before the work starts
+
+Everything is decoded by the existing, measured reduced decoders (`apps/worker/src/media.rs`, `docs/build.md` "Memory budget"), or the pass does not read the photo. `faces_small::plan` reads headers only and chooses, per file:
+
+| Format | What the pass does | Largest working picture | When it does not read the photo (and records why) |
+| --- | --- | --- | --- |
+| JPEG (baseline, 8-bit) | IDCT-scaled decode at 1/1, 1/2, 1/4 or 1/8 (`jpeg-decoder`); a plain decode only when the photo has at most 12.6 MP | 12 MP: whole (4000 px). 24 MP: 3000 px (1/2). 48 MP: 4000 px (1/2) | a **progressive** JPEG over 12.6 MP (it keeps every coefficient: the scaled decode of 24 MP is estimated above the plain one, which would make the full-size buffer), an arithmetic-coded, lossless or 12-bit JPEG over 12.6 MP, or any decode estimated over 128 MB |
+| HEIC / AVIF grid (iPhone) | tile by tile into a box-averaged buffer (`heif::decode_tiled`, libheif tile calls) | 12 MP: whole (4032 px). 48 MP: 2688 px (the averaging buffer is 12 bytes a pixel of the output when it reduces, so 4032 px would need 146 MB) | the estimate over 128 MB |
+| HEIC / AVIF, one picture (no grid) | libheif decodes it whole (6 B/px) | only at most 12.6 MP | anything bigger: no region decode exists for it |
+| PNG (not interlaced) | row by row, averaged down as it arrives | 3000 px for 24 MP | interlaced PNG and WebP over 12.6 MP (they need the whole picture) |
+| RAW | the camera's **embedded JPEG** (what the preview is made from), reduced like a JPEG; the sensor data is never developed | whatever the embedded JPEG gives (cameras write 1.6 MP to full size) | embedded JPEG under 2160 px on the long edge (the one RAW sample at hand, a Nikon 1 J2, is such a case), or none |
+
+The job **reserves its bound from `WORKER_MEMORY_BUDGET_MB` before it decodes** and waits for it like any heavy job (`MemoryBudget::reserve`, first come first served; two jobs never wait on each other, the provisional reservation is released first). First the usual `2 x the original + 48 MB` for the download,
+then, once the headers say what is needed (`faces_small::reserve_bytes`):
+
+```
+48 MB (allowance) + max( original + decoder estimate + working picture      <- decoding
+                       , working picture + tile (3 + 12 + 65 bytes per tile pixel = 74 MB for 960 x 960) + recognizer extra )   <- searching
+```
+
+the original is dropped between the two. The recognizer extra is 0 for SFace and MobileFaceNet and 200 MB for ResNet-50 (the same 200 MB `R50_TRANSIENT_BYTES` adds to a normal job). The decoder estimate is capped at 128 MB and the working picture at 36 MB, so **for a 10 MB original the job
+holds at most about 220 MB of the 640 MB budget, and about 420 MB with ResNet-50**; if the whole would not fit the budget the photo is recorded as skipped (`no decode of this file fits the memory bound`), never attempted.
+
+**Measured** (`faces_small::tests::measure`, one file per process, release build, SFace, one thread; synthetic files of the sizes in the first column, so no faces: the search runs, the recognizer does not). "Cold" is a worker that has loaded its models but not run anything yet, so the
+runtime's first tile activations are in the growth; "warm" one that has. Growth of the process's peak resident memory (`VmHWM`) over its resident size with the original already in memory, against what the job reserves for it **without the original and without the 48 MB allowance**
+(`reserve_bytes` minus both) and with the allowance:
+
+| Original | Decoder | Working picture | Peak growth, decode alone | Whole job, warm / cold | Reserved, minus the original and the allowance | Reserved, minus the original |
+| --- | --- | --- | --- | --- | --- | --- |
+| JPEG 24 MP | `jpeg_scaled` | 3000 x 2000 | +27 MB | +34 / +94 MB | 84 MB | 132 MB |
+| JPEG 12 MP | plain, whole | 4000 x 3000 | +37 MB | +35 / +104 MB | 102 MB | 150 MB |
+| JPEG 48 MP | `jpeg_scaled` | 4000 x 3000 | +60 MB | +52 / +116 MB | 109 MB | 157 MB |
+| PNG 24 MP (45 MB file) | `png_streamed` | 3000 x 2000 | +87 MB | +87 MB (cold) | 109 MB | 157 MB |
+| HEIC grid 12 MP | `heif_tiled` | 4032 x 3024 | +39 MB | +106 MB (cold) | 115 MB | 163 MB |
+| HEIC grid 48 MP | `heif_tiled` | 2688 x 2016 | +84 MB | +84 MB (cold) | 123 MB | 171 MB |
+| RAW, embedded JPEG 24 MP | `raw_preview` | 3000 x 2000 | +53 MB | +104 MB (cold) | 84 MB | 132 MB |
+| RAW, embedded JPEG 12 MP | `raw_preview` | 4000 x 3000 | +62 MB | +115 MB (cold) | 109 MB | 157 MB |
+
+The reservation (last column, which is what the job holds beyond its original) is above the measured peak in every row, by 28 to 87 MB (without the allowance it would not be: that is the allowance's reason, a cold first tile is 66 to 70 MB beyond the working picture, which is why a tile is budgeted at 80 bytes a pixel). Decode peaks are also a regression test that needs no model
+(`apps/worker/src/memcal.rs`, `small_faces_decode_stays_inside_what_the_job_reserves`). A worker that scans photos at all already holds the runtime's arenas, which a 960 px tile does not outgrow (a 1440 x 1088 input is bigger): in the steady state **the pass adds no resident memory to the worker, only
+what the job reserves and returns**.
+
+### What it finds: measurements
+
+Synthetic, and what that means: the faces are real (cut from public-domain portraits), the pictures they sit on are not (smooth coloured backgrounds with noise, no motion blur, no JPEG, no occlusion, no other faces). They measure how much resolution is worth, not how a family library behaves.
+
+`cargo test --release -p cyanotype-faces --test bakeoff small_faces -- --ignored --nocapture` (setup as for the bake-off; `FACES_SMALL_CANVASES` sets the canvases per size, 6 by default, `FACES_THREADS` the threads, 1). The same synthetic canvases as the small-face test
+above, but at the size of an original: the portraits' faces (at up to 2400 px, 108 sharp faces) are shrunk to a face of 8 to 32 px **in the 1440 px preview** (that is 33 to 133 px in a 6000 px original), six to a canvas, on a random coloured background.
+Each canvas goes through the preview pass (resize to 1440 px, YuNet at 1280, as today: "A") and then the tiled pass over the working picture the worker would decode for an original of that size ("A+B": 6000 x 4000 is decoded at 3000 px, 4000 x 3000 whole, 8000 x 6000 at 4000 px).
+"det" is the share of pasted faces that some box overlaps (IoU at least 0.3); "fp" the share that also has a fingerprint; "usable" the share whose fingerprint is within the recognizer's same-person threshold of the fingerprint of the same face at full size
+(0.363 SFace, 0.27 MobileFaceNet, 0.25 ResNet-50: the numbers of `people_math`). 36 faces a row.
+
+**6000 x 4000 (24 MP), preview 1440 x 960, working picture 3000 x 2000 (2.1x the preview), 12 tiles; per photo 187 ms preview pass, 956 ms tiled pass (contended)**
+
+| face px in the preview | det A | det A+B | fingerprint A | fingerprint A+B | usable A (SFace) | usable A+B SFace | MobileFaceNet | ResNet-50 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 | 0% | 0% | 0% | 0% | 0% | 0% | 0% | 0% |
+| 10 | 8% | 8% | 0% | 0% | 0% | 0% | 0% | 0% |
+| 12 | 28% | 28% | 0% | 0% | 0% | 0% | 0% | 0% |
+| 16 | 53% | 94% | 0% | 89% | 0% | 86% | 89% | 89% |
+| 20 | 75% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 24 | 89% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 32 | 97% | 100% | 53% | 100% | 53% | 100% | 100% | 100% |
+
+**4000 x 3000 (12 MP), preview 1440 x 1080, working picture 4000 x 3000 (2.8x the preview), 20 tiles; per photo 213 ms preview pass, 1399 ms tiled pass (contended)**
+
+| face px in the preview | det A | det A+B | fingerprint A | fingerprint A+B | usable A (SFace) | usable A+B SFace | MobileFaceNet | ResNet-50 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 | 0% | 0% | 0% | 0% | 0% | 0% | 0% | 0% |
+| 10 | 11% | 11% | 0% | 0% | 0% | 0% | 0% | 0% |
+| 12 | 28% | 89% | 0% | 86% | 0% | 83% | 86% | 86% |
+| 16 | 53% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 20 | 75% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 24 | 86% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 32 | 94% | 100% | 58% | 100% | 58% | 100% | 100% | 100% |
+
+**8000 x 6000 (48 MP), preview 1440 x 1080, working picture 4000 x 3000 (2.8x the preview), 20 tiles; per photo 253 ms preview pass, 1630 ms tiled pass (contended)**
+
+| face px in the preview | det A | det A+B | fingerprint A | fingerprint A+B | usable A (SFace) | usable A+B SFace | MobileFaceNet | ResNet-50 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 | 3% | 3% | 0% | 0% | 0% | 0% | 0% | 0% |
+| 10 | 6% | 6% | 0% | 0% | 0% | 0% | 0% | 0% |
+| 12 | 36% | 89% | 0% | 83% | 0% | 83% | 83% | 83% |
+| 16 | 44% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 20 | 69% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 24 | 92% | 100% | 0% | 100% | 0% | 100% | 100% | 100% |
+| 32 | 97% | 100% | 56% | 100% | 56% | 100% | 97% | 100% |
+
+What the tables say:
+
+- **The pass pays where the preview cannot fingerprint**: a face of 16 to 24 px in the preview (1.1 to 1.7 % of the long edge) gets a fingerprint in 89 to 100 % of the cases (none before: under 32 px there is none), and the fingerprint matches the same face at full size within the recognizer's threshold
+  for all three recognizers (86 to 100 %). A face of nominal 32 px, which the preview pass fingerprints for only 53 to 58 % of the cases (its box comes out a little under 32 px), gets one for 100 %, from more pixels.
+- **It cannot reach the smallest**: a face needs 32 px in the working picture, so the limit is 32 / (working picture / preview): **15.4 px in the preview for a 24 MP JPEG (3000 px working picture), 11.5 px for a 12 MP JPEG or a 48 MP one (4000 px), 17 px for a 48 MP HEIC grid (2688 px)**.
+  Under that there is no gain: 8 to 12 px faces (1 % of the long edge or less) stay as they are, found by the preview pass in 0 to 36 % of the cases and never fingerprinted. A 24 MP JPEG gets no better than 3000 px because there is no cheaper way to read it (below).
+- **Extra boxes on the synthetic canvases: none** (0.00 per canvas, preview pass and both together). On real clutter, which the canvases are not: the 108 portraits with their main face painted over (original of 3000 or 4000 px, upscaled from at most 2400 px, so smoother than a camera's pixels:
+  this under-counts), the preview pass found 0.10 faces a photo (bystanders and false boxes), the tiled pass **added 0.01 a photo at 3000 px and 0.04 at 4000 px** (one photo in a hundred, one in twenty-five), and gave 0.01 more a fingerprint. Whether those are false or unnoticed bystanders was not looked at one by one.
+  The new-face score of 0.8 (against 0.7) and the 32 px minimum are what keep that low. **A library of real photographs, with crowds, patterns, statues, posters and trees at native resolution, was not measured**; the owner's "Not a face" button is the remedy for what gets through.
+- Detection and fingerprint figures for the three recognizers differ by at most 3 points here: the pass makes the face bigger, and every recognizer is good at 40 px and more (the table "Small faces and detector input size").
+
+### What it costs
+
+Time per photo, measured on a shared 4-core development machine **while its load average was 11 to 15** (so about twice what a quiet one takes; the preview pass measured 150 ms a photo here against 75 ms in "Cost: time and memory"), release build, one thread, SFace:
+
+| Original | Decode | Search (tiles) | Tiles | Fingerprints |
+| --- | --- | --- | --- | --- |
+| JPEG 24 MP | 0.17 s | 0.8 to 1.2 s | 12 | 30 to 70 ms each, SFace (180 ms, ResNet-50) |
+| JPEG 12 MP | 0.2 s | 1.1 to 2.0 s | 20 | |
+| JPEG 48 MP | 0.5 to 0.8 s | 1.2 to 1.7 s | 20 | |
+| PNG 24 MP | 0.5 s | 0.6 s | 12 | |
+| HEIC grid 12 MP | 0.9 to 1.4 s | 1.0 to 2.5 s | 20 | |
+| HEIC grid 48 MP | 4 to 6 s | 1.0 s | 12 | |
+| RAW (embedded JPEG 24 MP) | 0.4 s | 1.5 s | 12 | |
+
+A tile is 40 to 75 ms (a 960 x 960 input; a 1440 x 1080 preview takes 75 ms on a quiet machine). On top: the download of the original (8 MB: tens of milliseconds from a local bucket, a few hundred from a remote one) and the store. On a tiled benchmark of the 130 portraits at 3000 px the median
+was 0.9 s a photo (12.5 tiles, with merge and fingerprints; `examples/bench.rs --small-edge 3000`), with ResNet-50 0.87 s: the tile search is the same whatever recognizer follows it.
+
+*Backfill of 50,000 photos.* Photos under 2160 px on the long edge and edited ones cost a database write; the rest cost about **1 to 1.5 s each** on a quiet 4-core machine (a phone's 12 MP JPEG or HEIC is the common case: 20 tiles), **2 to 3 s on a shared 2 vCPU VPS at one thread**. That is **about 1 to 2 days of background time
+for 50,000 photos** (against 3 to 5 hours for the normal faces backfill: the pass is about ten times its cost), behind uploads, search indexing and everything else, and it only starts once the normal backfill has finished. `WORKER_FACES_THREADS=2` takes about 30 % off. A new upload costs one such second after its normal job. Not measured: a real 50,000-photo
+library, or the production VPS; these are scaled from per-photo timings on a loaded machine.
+
+*Memory.* The job reserves **at most about 220 MB of the 640 MB budget for a 10 MB original** (48 MB allowance + original + 128 MB decoder estimate + a 36 MB working picture; the table above shows what typical files reserve: 135 to 205 MB with the original) against 96 MB for a normal faces job; with ResNet-50 add the same 200 MB a normal job adds
+(about 420 MB). While it runs, other jobs get the rest and wait when it is not enough (`worker.memory_budget.waits`); it runs only when no foreground job is runnable, so uploads are not held up behind it for long, but one that arrives meanwhile and needs a lot (a 100 MP progressive JPEG) waits for it to finish.
+**`WORKER_MEM_LIMIT` does not need raising for SFace or MobileFaceNet: keep 1280m.** The pass adds no resident model and its reservation comes out of the budget the limit was sized for. **With ResNet-50 the advice that was already there stands (1536m)**, and the pass makes it matter more: reserve 420 MB of 640 MB while it runs. Not measured: the whole worker at its
+limit with this pass, ResNet-50, the search models and an upload burst together.
+
+### Who should turn it on
+
+**Turn it on** if your photos have people who are small in the frame: groups, events, weddings, school and sports photos, travel photos with family in front of a view. There it takes faces of 1.1 to 2 % of the long edge, which the People page never saw or saw without a fingerprint, to the same footing as the rest, and the owner's questions
+("Is this X?") reach them. **Leave it off** (the default) for a library of portraits and phone selfies, for a small VPS you do not want busy for a day or two, or until you have looked at what People does with the faces it already has: small faces are the ones the recognizer is least sure about (the 24 px column of "Better recognizers, opt in"), the pass gives a fingerprint
+only from 32 px, and more faces means more suggestions to answer. A first look at its effect is cheap: switch it on, watch the Admin > Health card ("Small faces": photos searched, faces added, photos skipped), and look at a few photos with many people.
+
+### What it does not fix
+
+- Faces smaller than 15 px in the preview of a 24 MP JPEG (11 px for 12 MP), faces that are blurred, turned away, in profile, masked or behind sunglasses: the detector's limits and the recognizer's, only moved down a little.
+- Photos that are **edited** (rotated, straightened, cropped), photos under 2160 px, and the files the table says are not read: progressive and unusual JPEGs over 12.6 MP, a non-grid HEIC or a WebP over 12.6 MP, interlaced PNG over 12.6 MP, RAWs whose embedded JPEG is small (the sensor data is never developed). A 24 MP JPEG is searched at 3000 px, not at its own 6000: there is no
+  region or strip decode for it in `jpeg-decoder` or `image`, and a full decode is the 72 MB RGB buffer this pass does not make.
+- Live Photo and video frames, faces in a photo's other renditions, other people's photos, and the grouping itself: the thresholds were calibrated on faces at 32 px and up, which these are; a face the owner has already named is the more reliable anchor.
+- False boxes on real clutter were measured only on 108 portraits with their face painted over (above); a real library may differ.
+
 ## Bake-off
 
 ### The evaluation set
@@ -525,11 +715,13 @@ So 32 px is where a fingerprint becomes dependable, and that is the size the set
 | `FACES_MODEL_DIR` | worker | `<SEARCH_MODEL_DIR>/faces`, i.e. `/opt/cyanotype/models/faces` | Where `yunet.onnx` and `sface.onnx` are. |
 | `FACES_RECOGNIZER` | worker, assets | `sface` | `sface`, `arcface-mbf` or `arcface-r50` (any case). Read once at start by both services, which must agree; unknown values stop them at start. The two ArcFace ones are opt-in, see "Better recognizers, opt in". |
 | `FACES_ACCEPT_INSIGHTFACE_LICENSE` | worker, assets | `0` | `1`, `true`, `yes`, `on`: you accept that InsightFace's weights are for non-commercial research only. Required by `arcface-mbf` and `arcface-r50` (both services refuse to start without it), ignored by `sface`. |
+| `FACES_SMALL_FACES` | worker, assets | `0` | `1`, `true`, `yes`, `on` or `0`, `false`, `no`, `off` (any case; unset or empty is off, anything else stops both services at start). After the normal jobs, read each original once more and look for faces too small for the preview: "Small faces, opt in". |
 | `FACES_DOWNLOAD_DIR` | worker | `/var/lib/cyanotype/models/faces` | Where an opt-in recognizer's weights are downloaded and kept (a persistent, writable directory: the `faces_models` volume in the compose files). Unused by `sface`. |
 
 Fixed in code (`apps/worker/src/faces.rs`, `crates/cyanotype-faces`): detector input 1280 px on the long edge (previews are smaller and are not
 enlarged), score threshold 0.7, overlap threshold 0.3, at most 64 faces per photo, 32 px minimum for a fingerprint, unload after 300 s idle,
-sweep every 900 s.
+sweep every 900 s. The small-face pass (`apps/worker/src/faces_small.rs`, `crates/cyanotype-faces/src/tiles.rs`): working picture at most 4096 px and 12.6 MP and at least 2160 px, decode estimate at most 128 MB,
+tiles of 960 px with 192 px overlap, 32 px minimum in the working picture, 0.8 minimum score for a face the preview pass did not find.
 
 An unload also trims the allocator so the memory goes back to the OS (`apps/worker/src/memory.rs`, see docs/pets.md).
 
@@ -593,13 +785,13 @@ indexing and text. The queue is a job per photo; `GET /assets/processing` shows 
 - Watch: `GET /assets/processing` (`faces`: `scanned`, `total`, `found`, `queued`, `running`, `failed`, `percent`), the Datadog dashboard
   (backlog, photos per minute, time per photo, faces per photo), and the metrics below. Failed `faces` jobs show in the failure list and "Retry
   failed" requeues them.
-- Turn off: unset it and restart. Existing data stays until you delete it.
+- Turn off: unset it and restart. Existing data stays until you delete it. (The small-face pass is its own switch, `FACES_SMALL_FACES`; off, nothing new is read and what it found stays, "Small faces, opt in".)
 - Delete: `cyanotype faces delete --apply` (above).
 
 The active recognizer is reported in three places: the worker's start-up log line `face recognizer` (`model`, `recognizer`), the `faces` entry of `GET /assets/processing` (`model`, the id stored with the faces, and `recognizer`, the
 `FACES_RECOGNIZER` value) and the `model` tag of the metrics below.
 
-Metrics (`docs/observability.md`): `cyanotype.faces.model_loaded` (gauge, tag `model`), `cyanotype.faces.duration` (ms per photo, tag `model`),
+Metrics (`docs/observability.md`): the small-face pass has its own, `cyanotype.faces.small.duration`, `.tiles`, `.per_photo`, `.skipped` (tag `reason`) and `.failed`, and logs one `small faces searched` line a photo (path, tiles, detections, faces added and given a fingerprint); `cyanotype.faces.model_loaded` (gauge, tag `model`), `cyanotype.faces.duration` (ms per photo, tag `model`),
 `cyanotype.faces.per_photo` (faces found per photo), `cyanotype.faces.model_load_ms`, `cyanotype.faces.model_unavailable` (an opt-in model could not be downloaded or verified), the `faces` kind of `queue.*` and `jobs.*`.
 
 ## Tests
@@ -621,6 +813,13 @@ Metrics (`docs/observability.md`): `cyanotype.faces.model_loaded` (gauge, tag `m
   every threshold set keeps the orderings), `cyanotype-faces` `sface.rs` (unit: SFace's input is byte for byte what it was, ArcFace's is `(x - 127.5) / 127.5`), `apps/worker/src/face_download.rs` (unit, against a local HTTP server: a
   verified download is installed and reused, a wrong, short, long or failed one is never installed and leaves nothing behind, an unwritable directory is an error naming `FACES_DOWNLOAD_DIR`), and a model switch with the real networks in
   `apps/worker/src/faces.rs` (runs when `FACES_TEST_WEIGHTS_DIR` has `arcface_mbf_w600k.onnx`; CI has none and skips it).
+- Small faces: `crates/cyanotype-faces/src/tiles.rs` (unit, no model: the tiles cover the picture with the overlap and never exceed the tile, a face up to the overlap is whole in some tile, boxes cut by an inner edge are dropped, the merge adds,
+  upgrades and leaves alone as described, a partial box inside a known face is no new face, the cap holds); `apps/worker/src/faces_small.rs` (unit: the choice of reduction per format, plans for JPEG, progressive JPEG, HEIC grids and
+  too-small files, the working picture is upright like the preview for EXIF orientation 6, the reservation formula and its bound, and the end-to-end job against a real database, bucket and models: a face of 26 px in the preview that the preview pass
+  finds but cannot fingerprint gets its fingerprint **in the same row, keeping its person**, at the box where it was pasted; a normal rescan clears and redoes the pass; an edited photo is recorded as skipped);
+  `crates/cyanotype-core/tests/faces.rs` (the store: add, upgrade, no write if the scan or recipe moved on, progress, a rescan clears the pass and keeps a decided small face without its fingerprint, a rotate or crop does not); `apps/worker/src/memcal.rs` `small_faces_decode_stays_inside_what_the_job_reserves`
+  (decode peaks of JPEG 12/24/48 MP, progressive, PNG and HEIC grids, measured in a process of their own, stay inside what the job reserves; no model needed); the settings parsing in `cyanotype_core::faces`; the health card in
+  `apps/assets/src/routes/health_tests.rs` and `FacesCard.test.tsx`. The measurements: `tests/bakeoff.rs small_faces`, `examples/bench.rs --small-edge`, `faces_small::tests::measure`.
 - `crates/cyanotype-core/tests/people.rs`: **switching the recognizer** (SFace to MobileFaceNet and back, half way to ResNet-50 and back to SFace: after every rescanned photo the owner's view, people, names, counts, who decided, rejections, not-a-face marks
   and covers, is identical; and the grouping run in the middle changes nothing); a rescan after a rotate, a version change and a model change keeps people, rejections and covers; grouping makes people only
   from enough faces; a new face joins the right person and never one it was rejected from; the owner's decisions win and other owners are invisible; faces of one

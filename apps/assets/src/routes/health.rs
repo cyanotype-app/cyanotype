@@ -92,6 +92,7 @@ async fn faces_card(s: &AppState, workers: &[(String, Value, OffsetDateTime, boo
             "host": host, "reporting": fresh,
             "recognizer": f.get("recognizer"),
             "threads": f.get("threads"),
+            "small_faces": f.get("small_faces"),
             "weights_present": f.get("weights_present"),
             "last_download_error": f.get("last_download_error"),
             "last_download_error_at": f.get("last_download_error_at"),
@@ -99,9 +100,16 @@ async fn faces_card(s: &AppState, workers: &[(String, Value, OffsetDateTime, boo
         })
     });
     let env_on = |k: &str| i32::from(faces::parse_enabled(std::env::var(k).ok().as_deref())).to_string();
+    // The worker's own value when it reports one (nothing is guessed); this service's environment otherwise.
+    let small_on = worker
+        .as_ref()
+        .and_then(|w| w.get("small_faces"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| faces::small_faces_from_env().unwrap_or(false));
     let settings = json!([
         {"name": "FACES_ENABLED", "value": env_on("FACES_ENABLED")},
         {"name": "FACES_RECOGNIZER", "value": m.setting},
+        {"name": "FACES_SMALL_FACES", "value": i32::from(small_on).to_string()},
         {"name": "FACES_ACCEPT_INSIGHTFACE_LICENSE", "value": env_on("FACES_ACCEPT_INSIGHTFACE_LICENSE")},
         {"name": "WORKER_FACES_THREADS", "value": worker.as_ref().and_then(|w| w.get("threads")).cloned()},
     ]);
@@ -111,8 +119,16 @@ async fn faces_card(s: &AppState, workers: &[(String, Value, OffsetDateTime, boo
     } else {
         Value::Null
     };
+    // How far the pass over the originals has got (docs/faces.md, "Small faces, opt in"): only while it is on, the faces are on and the numbers can be read.
+    let small = if enabled && small_on {
+        let p = faces::small_progress(&s.db, None, m.name, faces::VERSION, faces::SMALL_VERSION).await?;
+        serde_json::to_value(p).map_err(|e| anyhow::anyhow!(e))?
+    } else {
+        Value::Null
+    };
     Ok(json!({
         "enabled": enabled,
+        "small_progress": small,
         "recognizer": recognizer,
         "settings": settings,
         "progress": progress,

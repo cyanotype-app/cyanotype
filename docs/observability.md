@@ -113,6 +113,11 @@ configuration in Datadog (distributions would need percentile aggregation enable
 | `cyanotype.faces.model_unavailable` | count | `model` | An opt-in face recognizer could not be downloaded or verified (`FACES_RECOGNIZER`, docs/faces.md): the faces loop logged an error and waits before trying again; no job is touched. |
 | `cyanotype.faces.duration` | histogram (ms) | `model` | Wall time per photo scanned for faces (download of the preview, decode, detection, fingerprints, store). |
 | `cyanotype.faces.per_photo` | histogram | `model` | Faces found per photo scanned. |
+| `cyanotype.faces.small.duration` | histogram (ms) | `model`, `path` | Wall time per photo of the small-face pass (`FACES_SMALL_FACES`, docs/faces.md): download of the original, decode, tiled search, fingerprints, store. `path` is the decoder (`jpeg_scaled`, `full`, `png_streamed`, `heif_tiled`, `heif`, `raw_preview`). |
+| `cyanotype.faces.small.tiles` | histogram | `model`, `path` | Tiles the detector ran over per photo in that pass. |
+| `cyanotype.faces.small.per_photo` | histogram | `model`, `path` | Faces that pass added or gave a fingerprint to, per photo it searched. |
+| `cyanotype.faces.small.skipped` | count | `model`, `reason` | A photo recorded as not searched: `edited`, `not_larger` (no more pixels than the preview needs), `no_cheap_decode` (no decode of it fits the memory bound), `undecodable`. |
+| `cyanotype.faces.small.failed` | count | `model` | The pass failed on a photo (storage or database trouble); it is not tried again until the worker restarts. |
 | `cyanotype.faces.model_load_ms` | histogram (ms) | `model` | Time to load the face models (once per load). |
 | `cyanotype.people.run_ms` | histogram (ms) | | Wall time of one grouping of an owner's faces into people (`docs/faces.md`, "People"). |
 | `cyanotype.people.assigned` / `.created` | count | | Faces that joined a known person, and new unnamed people, per run. |

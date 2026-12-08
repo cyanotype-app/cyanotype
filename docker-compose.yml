@@ -152,6 +152,7 @@ services:
       # docs/faces.md, "Better recognizers, opt in"); the worker's settings must match.
       FACES_RECOGNIZER: ${FACES_RECOGNIZER:-sface}
       FACES_ACCEPT_INSIGHTFACE_LICENSE: ${FACES_ACCEPT_INSIGHTFACE_LICENSE:-0}
+      FACES_SMALL_FACES: ${FACES_SMALL_FACES:-0}
       # Finding dogs and cats in photos is on unless set to 0 (docs/pets.md); the worker's setting must match.
       PETS_ENABLED: ${PETS_ENABLED:-1}
     labels:
@@ -169,6 +170,7 @@ services:
       FACES_ENABLED: ${FACES_ENABLED:-0}
       FACES_RECOGNIZER: ${FACES_RECOGNIZER:-sface}
       FACES_ACCEPT_INSIGHTFACE_LICENSE: ${FACES_ACCEPT_INSIGHTFACE_LICENSE:-0}
+      FACES_SMALL_FACES: ${FACES_SMALL_FACES:-0}
       PETS_ENABLED: ${PETS_ENABLED:-1}
     volumes:
       # Where the worker keeps an opt-in face recognizer it downloads (FACES_DOWNLOAD_DIR, docs/faces.md): empty unless FACES_RECOGNIZER

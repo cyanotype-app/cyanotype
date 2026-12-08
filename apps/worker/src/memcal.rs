@@ -255,3 +255,100 @@ fn peak_memory_large_inputs() {
         );
     }
 }
+
+// ---- the small-face pass's decode (docs/faces.md, "Small faces, opt in"): needs no model ---------------------------------
+//
+// `faces_small::plan` + `decode` in a child process of its own: the growth of the peak must stay under what `reserve_bytes` allows for the decode
+// phase (the decoder's estimate plus the upright copy of the working picture). The search phase needs the models: `faces_small::tests::measure`.
+
+#[test]
+fn small_faces_peak_child() {
+    let Ok(case) = std::env::var("CYANOTYPE_SMALLFACES_CASE") else {
+        return;
+    };
+    let png = |w: u32, h: u32| {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb(crate::testgen::pixel(x, y, w, h)));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    };
+    let jpeg = |w: u16, h: u16, prog: bool| {
+        let mut s = crate::testgen::JpegSpec::new(w, h);
+        s.progressive = prog;
+        crate::testgen::jpeg(s)
+    };
+    let (name, bytes): (&str, Vec<u8>) = match case.as_str() {
+        "jpeg24" => ("a.jpg", jpeg(6000, 4000, false)),
+        "jpeg12_progressive" => ("a.jpg", jpeg(4000, 3000, true)),
+        "jpeg12" => ("a.jpg", jpeg(4000, 3000, false)),
+        "jpeg48" => ("a.jpg", jpeg(8000, 6000, false)),
+        "png24" => ("a.png", png(6000, 4000)),
+        "heic_grid12" => ("a.heic", crate::testgen::grid_heic_of_size(4032, 3024, false)),
+        "heic_grid48" => ("a.heic", crate::testgen::grid_heic_of_size(8064, 6048, false)),
+        other => panic!("unknown case {other}"),
+    };
+    let bytes = Arc::new(bytes);
+    let kind = formats::sniff(&bytes, name).expect("supported");
+    reset_peak();
+    let base = kb("VmRSS:");
+    let t = std::time::Instant::now();
+    let crate::faces_small::Planned::Go(plan) = crate::faces_small::plan(kind, &bytes).unwrap() else {
+        panic!("{case}: skipped");
+    };
+    let w = crate::faces_small::decode(&plan, &bytes).unwrap();
+    let peak = kb("VmHWM:");
+    let work = u64::from(w.w) * u64::from(w.h) * 3;
+    eprintln!(
+        "SMALLPEAK mb={} allowed_mb={} work={}x{} secs={:.2} path={}",
+        peak.saturating_sub(base) / 1024,
+        (plan.decode_bytes + work) >> 20,
+        w.w,
+        w.h,
+        t.elapsed().as_secs_f64(),
+        plan.path
+    );
+}
+
+#[test]
+fn small_faces_decode_stays_inside_what_the_job_reserves() {
+    for case in [
+        "jpeg24",
+        "jpeg12_progressive",
+        "jpeg12",
+        "jpeg48",
+        "png24",
+        "heic_grid12",
+        "heic_grid48",
+    ] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "memcal::small_faces_peak_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CYANOTYPE_SMALLFACES_CASE", case)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "child failed for {case}:\n{text}");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("SMALLPEAK "))
+            .unwrap_or_else(|| panic!("no SMALLPEAK line for {case}:\n{text}"));
+        let field = |k: &str| -> String {
+            line.split_whitespace()
+                .find_map(|f| f.strip_prefix(k))
+                .unwrap_or_else(|| panic!("no {k} in {line}"))
+                .to_owned()
+        };
+        let (mb, allowed): (u64, u64) = (field("mb=").parse().unwrap(), field("allowed_mb=").parse().unwrap());
+        eprintln!("SMALLFACES decode {case}: +{mb} MB (allowed {allowed} MB) {line}");
+        assert!(
+            mb <= allowed,
+            "{case}: measured +{mb} MB, the job would reserve {allowed} MB"
+        );
+    }
+}

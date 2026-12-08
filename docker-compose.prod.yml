@@ -109,6 +109,8 @@ services:
       # The recognizer the People queries read (and the licence acceptance an InsightFace one needs); the same as the worker's.
       FACES_RECOGNIZER: ${FACES_RECOGNIZER:-sface}
       FACES_ACCEPT_INSIGHTFACE_LICENSE: ${FACES_ACCEPT_INSIGHTFACE_LICENSE:-0}
+      # The opt-in search of the originals for small faces (docs/faces.md, "Small faces, opt in"); only validated here, the worker acts on it.
+      FACES_SMALL_FACES: ${FACES_SMALL_FACES:-0}
       # Whether the Pets view, the pets filter and the pets rule exist; must be the same as the worker's (docs/pets.md).
       PETS_ENABLED: ${PETS_ENABLED:-1}
       TRASH_RETENTION_DAYS: ${TRASH_RETENTION_DAYS:-30}
@@ -150,6 +152,10 @@ services:
       # (docs/faces.md, "Better recognizers, opt in"). Must be the same as the assets service's.
       FACES_RECOGNIZER: ${FACES_RECOGNIZER:-sface}
       FACES_ACCEPT_INSIGHTFACE_LICENSE: ${FACES_ACCEPT_INSIGHTFACE_LICENSE:-0}
+      # Off by default. 1: after the normal jobs, look for faces too small for the 1440 px preview in a larger picture decoded from the original, in tiles
+      # (docs/faces.md, "Small faces, opt in": each job holds about 130 to 220 MB of the byte budget; read "what it costs" before switching it on). Must be a
+      # yes or a no; the assets service validates it too.
+      FACES_SMALL_FACES: ${FACES_SMALL_FACES:-0}
       # Finding dogs and cats in photos (docs/pets.md): ON unless set to 0. Threads of its ONNX session (the same trade-off). Must be the
       # same as the assets service's. Its detector only runs for the few photos the search embedding says hold a dog or a cat.
       PETS_ENABLED: ${PETS_ENABLED:-1}
