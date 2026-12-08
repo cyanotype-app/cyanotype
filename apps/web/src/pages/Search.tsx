@@ -871,6 +871,7 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
   });
   const zip = useZip({ target: sel.target(scope), onStarted: (message) => show({ message }), onError: (e) => failure(e, "Couldn’t download.") });
 
+  // Keyboard, as in the Library: Escape clears the selection; Delete or Backspace asks, then trashes it. Never while a field has focus (the search box!).
   useEffect(() => {
     if (open !== null || confirmed || addIds !== null || shareTarget !== null || namingPet !== null || tools.active) return;
     function onKey(e: KeyboardEvent) {
@@ -880,6 +881,9 @@ function Results({ params, onClearFilters }: { params: SearchParams; onClearFilt
       if (e.key === "Escape" && sel.selecting) {
         e.preventDefault();
         sel.escape();
+      } else if ((e.key === "Delete" || e.key === "Backspace") && sel.count > 0) {
+        e.preventDefault();
+        setConfirmed(true);
       }
     }
     document.addEventListener("keydown", onKey);
