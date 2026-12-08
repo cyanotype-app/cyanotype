@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { loadSkipKnown, saveSkipKnown } from "../upload/precheckPref";
 import { Block, Group, Loading, Row, Section } from "../settings/kit";
 import { Segmented, Switch } from "../ui/Controls";
 import { usePrefs } from "../usePrefs";
@@ -5,6 +7,7 @@ import { usePrefs } from "../usePrefs";
 /** Settings > Display: the per-user switches that shape how the library looks (GET/PUT /assets/prefs). */
 export function DisplaySettings() {
   const { prefs, update } = usePrefs();
+  const [skipKnown, setSkipKnown] = useState(loadSkipKnown);
   if (!prefs) return <Loading />;
   return (
     <div>
@@ -29,6 +32,22 @@ export function DisplaySettings() {
               ]}
             />
           </Row>
+        </Group>
+      </Section>
+
+      <Section title="Uploads" description="Kept in this browser.">
+        <Group>
+          <Block>
+            <Switch
+              label="Skip files that match by name, size and date"
+              hint="A file the library already has under the same name, size and modified date is not read again. A different file that happens to match all three would be skipped too; turn off to read every file."
+              checked={skipKnown}
+              onChange={(on) => {
+                setSkipKnown(on);
+                saveSkipKnown(on);
+              }}
+            />
+          </Block>
         </Group>
       </Section>
 
