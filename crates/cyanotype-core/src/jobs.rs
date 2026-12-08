@@ -1,10 +1,15 @@
 //! Postgres job queue. Enqueue is idempotent per (kind, asset, version);
 //! claiming uses `FOR UPDATE SKIP LOCKED` so any number of workers can run.
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Result;
 use sqlx::{PgExecutor, PgPool, postgres::PgListener};
 use tokio::sync::Notify;
+
+use crate::metrics;
 use uuid::Uuid;
 
 /// The NOTIFY channel a trigger on `jobs` (migration 0007) signals whenever a job becomes queued.
@@ -134,16 +139,21 @@ pub async fn claim(pool: &PgPool, kind: &str) -> Result<Option<Job>> {
 /// oldest. Same rules as [`claim`].
 pub async fn claim_batch(pool: &PgPool, kind: &str, limit: i64) -> Result<Vec<Job>> {
     reap_exhausted(pool, kind).await?;
-    let mut jobs = sqlx::query_as::<_, Job>(
-        "UPDATE jobs SET state = 'running', locked_at = now(), attempts = attempts + 1
-         WHERE id IN (
-             SELECT id FROM jobs
+    // `waited` is read before the update: how long the job was runnable (queued and due) before this claim. A job reclaimed from
+    // a dead worker was never waiting, so it has none.
+    let rows = sqlx::query_as::<_, ClaimRow>(
+        "WITH picked AS (
+             SELECT id, priority,
+                    CASE WHEN state = 'queued' THEN extract(epoch FROM now() - run_after)::float8 END AS waited
+             FROM jobs
              WHERE kind = $1 AND attempts < $3 AND run_after <= now()
                AND (state = 'queued' OR (state = 'running' AND locked_at < now() - make_interval(secs => $2)))
              ORDER BY priority, run_after, id
              FOR UPDATE SKIP LOCKED
              LIMIT $4)
-         RETURNING id, kind, asset_id, version, attempts",
+         UPDATE jobs SET state = 'running', locked_at = now(), attempts = attempts + 1
+         FROM picked WHERE jobs.id = picked.id
+         RETURNING jobs.id, jobs.kind, jobs.asset_id, jobs.version, jobs.attempts, picked.priority, picked.waited",
     )
     .bind(kind)
     .bind(STALE_AFTER_SECS as f64)
@@ -151,9 +161,41 @@ pub async fn claim_batch(pool: &PgPool, kind: &str, limit: i64) -> Result<Vec<Jo
     .bind(limit)
     .fetch_all(pool)
     .await?;
+    let m = metrics::global();
+    let mut jobs: Vec<Job> = rows
+        .into_iter()
+        .map(|r| {
+            if let Some(w) = r.waited {
+                m.histogram(
+                    "jobs.queue_wait",
+                    w.max(0.0) * 1000.0,
+                    &[("kind", kind), ("class", class_of(r.priority))],
+                );
+            }
+            r.job
+        })
+        .collect();
     // RETURNING has no order; hand them back in id order so a batch is processed predictably.
     jobs.sort_by_key(|j| j.id);
     Ok(jobs)
+}
+
+#[derive(sqlx::FromRow)]
+struct ClaimRow {
+    #[sqlx(flatten)]
+    job: Job,
+    priority: i16,
+    waited: Option<f64>,
+}
+
+/// The `class` tag of the queue-wait metric: backfills (migrations, model swaps, sweeps) queue behind everything and wait for hours by
+/// design, so they must not drown the foreground's wait in one histogram.
+fn class_of(priority: i16) -> &'static str {
+    if priority >= PRIORITY_BACKFILL {
+        "backfill"
+    } else {
+        "normal"
+    }
 }
 
 /// Is any job of `kinds` runnable right now? Background work (embedding) checks this before taking a job, so a
@@ -223,60 +265,133 @@ pub async fn next_due_in(pool: &PgPool, kinds: &[&str]) -> Result<Option<Duratio
     Ok(secs.map(|s| Duration::from_secs_f64(s.max(0.0))))
 }
 
-/// The worker's idle wait: returns when a job was queued (notification), when the earliest delayed retry among
-/// `kinds` comes due, or after `fallback` (the safety net for a missed notification and for stale-job reclaim),
-/// whichever is first. Callers claim again afterwards.
-pub async fn wait_for_work(pool: &PgPool, waker: &JobWaker, kinds: &[&str], fallback: Duration) {
-    let nap = match next_due_in(pool, kinds).await {
-        // A tiny floor so a due-now job (or clock skew) cannot spin the loop.
-        Ok(Some(due)) => due.max(Duration::from_millis(50)).min(fallback),
-        Ok(None) => fallback,
-        Err(e) => {
-            tracing::error!(error = %format!("{e:#}"), "could not look up the next due job");
-            Duration::from_secs(5).min(fallback)
+/// Why [`wait_for_work`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// A job of one of the loop's kinds was queued (or the listener reconnected, which may have lost messages).
+    Notify,
+    /// The earliest delayed retry among the kinds came due.
+    Due,
+    /// The fallback interval elapsed with nothing heard: the safety net (missed notification, stale-job reclaim).
+    Poll,
+}
+
+impl Wake {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Due => "due",
+            Self::Poll => "poll",
         }
-    };
-    tokio::select! {
-        () = waker.woken() => {}
-        () = tokio::time::sleep(nap) => {}
     }
 }
 
-/// Wakes the worker the moment a job is queued. A background task owns one **dedicated** Postgres connection
-/// (not taken from the pool, so it can never starve it) that LISTENs on [`NOTIFY_CHANNEL`] and signals a
-/// [`Notify`]. Wake-ups coalesce: any number of notifications while the worker is busy leave one pending
-/// permit, and the worker then claims until the queue is empty.
+/// The worker's idle wait: returns when a job of the waker's kinds was queued (notification), when the earliest delayed retry among
+/// `kinds` comes due, or after `fallback` (the safety net for a missed notification and for stale-job reclaim),
+/// whichever is first. Callers claim again afterwards. Counts `queue.wakeups{loop, source}`.
+pub async fn wait_for_work(pool: &PgPool, waker: &JobWaker, kinds: &[&str], fallback: Duration) -> Wake {
+    let (nap, due_first) = match next_due_in(pool, kinds).await {
+        // A tiny floor so a due-now job (or clock skew) cannot spin the loop.
+        Ok(Some(due)) => (due.max(Duration::from_millis(50)).min(fallback), due < fallback),
+        Ok(None) => (fallback, false),
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "could not look up the next due job");
+            (Duration::from_secs(5).min(fallback), false)
+        }
+    };
+    let wake = tokio::select! {
+        () = waker.woken() => Wake::Notify,
+        () = tokio::time::sleep(nap) => if due_first { Wake::Due } else { Wake::Poll },
+    };
+    metrics::global().count("queue.wakeups", 1, &[("loop", waker.name()), ("source", wake.as_str())]);
+    wake
+}
+
+/// One dedicated Postgres connection that LISTENs on [`NOTIFY_CHANNEL`] for the whole process and fans each notification out to the
+/// loops that care. The payload is the job kind (the trigger of migration 0007), so an `embed` job wakes the embed loop and not the
+/// foreground one, and the worker holds one listening session instead of one per loop. It is not taken from the pool, so it can never
+/// starve it.
 ///
-/// Notifications are a latency optimisation, never the source of truth: the worker also polls on a fallback
-/// interval, and the listener signals a wake-up after every (re)connect because notifications sent while it was
-/// disconnected are lost.
+/// Wake-ups coalesce: a loop's [`JobWaker`] holds at most one pending permit, however many notifications arrive while it is busy (a
+/// 2,000-photo upload commits 2,000 transactions and leaves each loop one wake-up to find them all), and it claims until its queue is
+/// empty.
+///
+/// Notifications are a latency optimisation, never the source of truth: loops also poll on a fallback interval, and every waker is
+/// signalled after each (re)connect because notifications sent while the listener was disconnected are lost.
+#[derive(Clone)]
+pub struct JobHub {
+    subs: Arc<Mutex<Vec<Sub>>>,
+}
+
+struct Sub {
+    /// Empty: every kind.
+    kinds: Vec<String>,
+    notify: Arc<Notify>,
+}
+
+impl JobHub {
+    /// Start listening. Returns immediately; the connection (and any reconnection) happens in the background.
+    pub fn spawn(database_url: &str) -> Self {
+        let hub = Self {
+            subs: Arc::new(Mutex::new(Vec::new())),
+        };
+        tokio::spawn(listen_forever(database_url.to_string(), hub.subs.clone()));
+        hub
+    }
+
+    /// A waker for the loop `name` (a metric tag) that is signalled when a job of one of `kinds` is queued; no kinds means all of them.
+    pub fn waker(&self, name: &'static str, kinds: &[&str]) -> JobWaker {
+        let notify = Arc::new(Notify::new());
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).push(Sub {
+            kinds: kinds.iter().map(|k| (*k).to_string()).collect(),
+            notify: notify.clone(),
+        });
+        JobWaker { name, notify }
+    }
+}
+
+/// What one loop waits on (see [`JobHub`]).
 #[derive(Clone)]
 pub struct JobWaker {
+    name: &'static str,
     notify: Arc<Notify>,
 }
 
 impl JobWaker {
-    /// Start listening. Returns immediately; the connection (and any reconnection) happens in the background.
-    pub fn spawn(database_url: &str) -> Self {
-        let notify = Arc::new(Notify::new());
-        tokio::spawn(listen_forever(database_url.to_string(), notify.clone()));
-        Self { notify }
-    }
-
     /// A waker nothing signals (tests, or a caller that only wants the fallback poll).
     pub fn inert() -> Self {
         Self {
+            name: "inert",
             notify: Arc::new(Notify::new()),
         }
     }
 
-    /// Completes when a job was queued since the last call (or the listener (re)connected).
+    /// The loop's name, as tagged on `queue.wakeups`.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Completes when a job of this waker's kinds was queued since the last call (or the listener (re)connected).
     pub async fn woken(&self) {
         self.notify.notified().await;
     }
 }
 
-async fn listen_forever(url: String, notify: Arc<Notify>) {
+fn wake_all(subs: &Mutex<Vec<Sub>>) {
+    for s in subs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        s.notify.notify_one();
+    }
+}
+
+fn wake_kind(subs: &Mutex<Vec<Sub>>, kind: &str) {
+    for s in subs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if s.kinds.is_empty() || s.kinds.iter().any(|k| k == kind) {
+            s.notify.notify_one();
+        }
+    }
+}
+
+async fn listen_forever(url: String, subs: Arc<Mutex<Vec<Sub>>>) {
     let mut backoff = Duration::from_millis(500);
     loop {
         // (Re)connect. `PgListener` also reconnects by itself after a dropped connection; this loop covers
@@ -290,22 +405,29 @@ async fn listen_forever(url: String, notify: Arc<Notify>) {
                 continue;
             }
         };
-        backoff = Duration::from_millis(500);
+        let up_since = std::time::Instant::now();
         tracing::info!(channel = NOTIFY_CHANNEL, "listening for new jobs");
         // Anything queued while we were not listening produced no message we can see.
-        notify.notify_one();
+        wake_all(&subs);
         loop {
             match listener.try_recv().await {
-                Ok(Some(_)) => notify.notify_one(),
+                Ok(Some(n)) => wake_kind(&subs, n.payload()),
                 // The connection dropped and sqlx re-established it (and re-LISTENed): messages may have been lost.
                 Ok(None) => {
                     tracing::warn!("job listener reconnected");
-                    notify.notify_one();
+                    metrics::global().count("queue.listener_reconnects", 1, &[]);
+                    wake_all(&subs);
                 }
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "job listener failed; reconnecting");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    notify.notify_one();
+                    metrics::global().count("queue.listener_reconnects", 1, &[]);
+                    // A connection that held for a while starts the backoff over; one that keeps dropping backs off up to 30 s.
+                    if up_since.elapsed() > Duration::from_secs(60) {
+                        backoff = Duration::from_millis(500);
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    wake_all(&subs);
                     break;
                 }
             }

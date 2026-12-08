@@ -1779,6 +1779,127 @@
     },
     {
       "definition": {
+        "type": "note",
+        "content": "## Waiting for a worker (how fast a queued job is picked up)\nWorkers wake on Postgres NOTIFY and poll every 30 s as the safety net. `class:backfill` (migrations, model swaps, sweeps) waits for hours by design; read `class:normal`.",
+        "background_color": "white",
+        "font_size": "14",
+        "text_align": "left",
+        "show_tick": false,
+        "has_padding": true
+      },
+      "layout": {
+        "x": 0,
+        "y": 66,
+        "width": 12,
+        "height": 1
+      }
+    },
+    {
+      "definition": {
+        "type": "timeseries",
+        "title": "Time from runnable to started p50 / p95 (ms), normal class",
+        "show_legend": true,
+        "legend_layout": "auto",
+        "requests": [
+          {
+            "display_type": "line",
+            "response_format": "timeseries",
+            "queries": [
+              {
+                "data_source": "metrics",
+                "name": "a",
+                "query": "avg:cyanotype.jobs.queue_wait.median{$env,class:normal} by {kind}"
+              },
+              {
+                "data_source": "metrics",
+                "name": "b",
+                "query": "max:cyanotype.jobs.queue_wait.95percentile{$env,class:normal} by {kind}"
+              }
+            ],
+            "formulas": [
+              {
+                "formula": "a"
+              },
+              {
+                "formula": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 67,
+        "width": 6,
+        "height": 3
+      }
+    },
+    {
+      "definition": {
+        "type": "timeseries",
+        "title": "Worker wake-ups by source (notify = instant, due = retry timer, poll = safety net)",
+        "show_legend": true,
+        "legend_layout": "auto",
+        "requests": [
+          {
+            "display_type": "bars",
+            "response_format": "timeseries",
+            "queries": [
+              {
+                "data_source": "metrics",
+                "name": "q",
+                "query": "sum:cyanotype.queue.wakeups{$env} by {source}.as_count().rollup(sum, 60)"
+              }
+            ],
+            "formulas": [
+              {
+                "formula": "q"
+              }
+            ]
+          }
+        ]
+      },
+      "layout": {
+        "x": 6,
+        "y": 67,
+        "width": 3,
+        "height": 3
+      }
+    },
+    {
+      "definition": {
+        "type": "timeseries",
+        "title": "Job listener reconnects",
+        "show_legend": true,
+        "legend_layout": "auto",
+        "requests": [
+          {
+            "display_type": "bars",
+            "response_format": "timeseries",
+            "queries": [
+              {
+                "data_source": "metrics",
+                "name": "q",
+                "query": "sum:cyanotype.queue.listener_reconnects{$env}.as_count().rollup(sum, 60)"
+              }
+            ],
+            "formulas": [
+              {
+                "formula": "q"
+              }
+            ]
+          }
+        ]
+      },
+      "layout": {
+        "x": 9,
+        "y": 67,
+        "width": 3,
+        "height": 3
+      }
+    },
+    {
+      "definition": {
         "type": "log_stream",
         "title": "Worker errors and warnings",
         "logset": "",
@@ -1798,7 +1919,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 66,
+        "y": 70,
         "width": 12,
         "height": 5
       }
