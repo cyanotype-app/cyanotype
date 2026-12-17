@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import { AuthProvider } from "../auth";
 import { shareApi } from "../shareApi";
 import { album, detail, item, withRaw } from "../test/fixtures";
 import { link } from "../test/shareFixtures";
+import { WithUploads } from "../test/WithUploads";
 import { AlbumPage } from "./Album";
 import { Albums } from "./Albums";
 
@@ -31,10 +32,12 @@ const renderAt = (path: string) =>
   render(
     <MemoryRouter initialEntries={[path]}>
       <AuthProvider>
-        <Routes>
+        <WithUploads>
+<Routes>
           <Route path="/albums" element={<Albums />} />
           <Route path="/albums/:id" element={<AlbumPage />} />
         </Routes>
+</WithUploads>
       </AuthProvider>
     </MemoryRouter>,
   );
@@ -284,5 +287,65 @@ describe("Album page", () => {
     const box = screen.getByRole("dialog", { name: "photo-1.jpg" });
     await user.click(within(box).getByRole("button", { name: "Remove from favorites" }));
     expect(fav).toHaveBeenLastCalledWith(["id-1"], false);
+  });
+});
+
+describe("Album page: uploading into the album", () => {
+  const photo = () => new File(["x"], "new.jpg", { type: "image/jpeg", lastModified: 1_600_000_000_000 });
+  /** A server that takes any upload as a new photo, `listed` photos in the album, and records the album adds. */
+  const setup = (over: Parameters<typeof album>[1] = {}, photos = [item(1), item(2)]) => {
+    vi.spyOn(api, "getAlbum").mockResolvedValue(album(3, { title: "Trip", ...over }));
+    const list = vi.spyOn(api, "listAlbumAssets").mockResolvedValue({ items: photos, next_cursor: null, next_before: null });
+    vi.spyOn(api, "checkUpload").mockResolvedValue({ status: "upload", upload_id: "u", part_size: 100, parts: [{ number: 1, url: "/p/1" }], uploaded: [] });
+    vi.spyOn(api, "putPart").mockResolvedValue({ etag: '"e"' });
+    vi.spyOn(api, "completeUpload").mockResolvedValue({ asset_id: "id-new" });
+    const add = vi.spyOn(api, "addToAlbum").mockResolvedValue({ count: 1 });
+    renderAt("/albums/album-3");
+    return { list, add };
+  };
+
+  it("uploads from the Upload menu into this album, then shows the new photo without a reload", async () => {
+    const { list, add } = setup();
+    const user = userEvent.setup({ applyAccept: false });
+    await screen.findByAltText("photo-1.jpg");
+    const before = list.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "Upload to this album" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Photos and videos" }));
+    await user.upload(screen.getByLabelText("Choose photos"), photo());
+    await waitFor(() => expect(add).toHaveBeenCalledWith("album-3", ["id-new"]));
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it("does not offer it on a smart album, and swallows a drop there without uploading", async () => {
+    const { add } = setup({ smart: true, rules: { match: "all", archived: "exclude", rules: [{ field: "favorite", value: true }] } });
+    await screen.findByAltText("photo-1.jpg");
+    expect(screen.queryByRole("button", { name: "Upload to this album" })).not.toBeInTheDocument();
+    const drop = { types: ["Files"], files: [photo()] };
+    const page = document.querySelector("[data-album-drop]")!;
+    fireEvent.dragEnter(page, { dataTransfer: drop });
+    expect(document.querySelector("[data-drop-overlay]")).toBeNull();
+    fireEvent.drop(page, { dataTransfer: drop });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(add).not.toHaveBeenCalled();
+  });
+
+  it("names the album in the drop overlay and adds dropped files to it", async () => {
+    const { add } = setup();
+    await screen.findByAltText("photo-1.jpg");
+    const page = document.querySelector("[data-album-drop]")!;
+    const drop = { types: ["Files"], files: [photo()], items: [] };
+    fireEvent.dragEnter(page, { dataTransfer: drop });
+    expect(document.querySelector("[data-drop-overlay]")).toHaveTextContent("Drop photos or folders to add them to Trip");
+    fireEvent.drop(page, { dataTransfer: drop });
+    await waitFor(() => expect(add).toHaveBeenCalledWith("album-3", ["id-new"]));
+    await waitFor(() => expect(document.querySelector("[data-drop-overlay]")).toBeNull());
+  });
+
+  it("offers Upload next to Add photos on an empty album", async () => {
+    setup({}, []);
+    expect(await screen.findByText("This album is empty")).toBeInTheDocument();
+    const empty = within(screen.getByText("This album is empty").parentElement!);
+    expect(empty.getByRole("button", { name: "Add photos" })).toBeInTheDocument();
+    expect(empty.getByRole("button", { name: "Upload" })).toBeInTheDocument();
   });
 });

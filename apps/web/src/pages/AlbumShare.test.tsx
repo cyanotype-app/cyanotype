@@ -7,6 +7,7 @@ import { AuthProvider } from "../auth";
 import { shareApi } from "../shareApi";
 import { album, detail, item } from "../test/fixtures";
 import { link } from "../test/shareFixtures";
+import { WithUploads } from "../test/WithUploads";
 import { AlbumPage } from "./Album";
 import { Albums } from "./Albums";
 
@@ -34,10 +35,12 @@ const renderAt = (path: string) =>
   render(
     <MemoryRouter initialEntries={[path]}>
       <AuthProvider>
-        <Routes>
+        <WithUploads>
+<Routes>
           <Route path="/albums" element={<Albums />} />
           <Route path="/albums/:id" element={<AlbumPage />} />
         </Routes>
+</WithUploads>
       </AuthProvider>
     </MemoryRouter>,
   );

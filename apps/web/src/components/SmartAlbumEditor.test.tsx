@@ -7,6 +7,7 @@ import { AuthProvider } from "../auth";
 import { album, item, namedPet, person } from "../test/fixtures";
 import { PeopleProvider } from "../usePeople";
 import { PetsProvider } from "../usePets";
+import { WithUploads } from "../test/WithUploads";
 import { AlbumPage } from "../pages/Album";
 import { Albums } from "../pages/Albums";
 import { Route, Routes } from "react-router-dom";
@@ -160,9 +161,11 @@ describe("a smart album's page", () => {
     render(
       <MemoryRouter initialEntries={["/albums/album-1"]}>
         <AuthProvider>
-          <Routes>
+          <WithUploads>
+<Routes>
             <Route path="/albums/:id" element={<AlbumPage />} />
           </Routes>
+</WithUploads>
         </AuthProvider>
       </MemoryRouter>,
     );

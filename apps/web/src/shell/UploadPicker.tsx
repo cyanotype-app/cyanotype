@@ -1,12 +1,13 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { ACCEPT, filterFiles } from "../upload/files";
+import type { AlbumTarget } from "../upload/queue";
 import { useUploads } from "../upload/UploadProvider";
 
 interface Picker {
   /** Open the system file picker (`folder`: a whole folder, where the browser offers it). */
-  pick: (kind?: "files" | "folder") => void;
-  /** Queue files from anywhere (a drop, say). Unsupported types are counted, not uploaded. */
-  add: (files: File[]) => void;
+  pick: (kind?: "files" | "folder", album?: AlbumTarget) => void;
+  /** Queue files from anywhere (a drop, say), into `album` if given. Unsupported types are counted, not uploaded. */
+  add: (files: File[], album?: AlbumTarget) => void;
   /** "3 files were skipped…" after the last pick, until dismissed. */
   notice: string | null;
   dismissNotice: () => void;
@@ -19,23 +20,30 @@ export function UploadPickerProvider({ children }: { children: ReactNode }) {
   const { queue } = useUploads();
   const files = useRef<HTMLInputElement>(null);
   const folder = useRef<HTMLInputElement>(null);
+  // The album of the pick in progress. Every pick sets it (or clears it): there is no reliable event for a cancelled picker, so a
+  // later pick for no album must not inherit the one before.
+  const target = useRef<AlbumTarget | undefined>(undefined);
   const [notice, setNotice] = useState<string | null>(null);
 
   const add = useCallback(
-    (list: File[]) => {
+    (list: File[], album?: AlbumTarget) => {
       const { accepted, skipped } = filterFiles(list);
-      if (accepted.length) queue.add(accepted);
+      if (accepted.length && album) queue.add(accepted, undefined, album);
+      else if (accepted.length) queue.add(accepted);
       setNotice(skipped ? `${skipped} file${skipped === 1 ? " was" : "s were"} skipped (not a supported photo type).` : null);
     },
     [queue],
   );
-  const pick = useCallback((kind: "files" | "folder" = "files") => {
+  const pick = useCallback((kind: "files" | "folder" = "files", album?: AlbumTarget) => {
+    target.current = album;
     (kind === "folder" ? folder : files).current?.click();
   }, []);
   const value = useMemo(() => ({ pick, add, notice, dismissNotice: () => setNotice(null) }), [pick, add, notice]);
 
   const onChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    add(Array.from(e.target.files ?? []));
+    const album = target.current;
+    target.current = undefined;
+    add(Array.from(e.target.files ?? []), album);
     e.target.value = ""; // the same files may be chosen again
   };
   return (

@@ -5,10 +5,10 @@ import { api, type MyUsage } from "../api";
 import { blockText, limitsLine, meters, warningFor } from "../limitsText";
 import { cn } from "../ui/cn";
 import { useUploads } from "./UploadProvider";
-import { orderItems, type UploadItem } from "./queue";
+import { orderItems, type AlbumProblem, type UploadItem, type UploadQueue } from "./queue";
 import { useUploadStats } from "./useUploadStats";
 import { bytesLabel } from "../adminText";
-import { cancelAllPrompt, cancelLabel, countsLine, finishLine, needsCancelConfirm, progressLine, retryCanceledLabel, rowLabel, skippedNote, stallNotice, tabTitle, uploadingTitle, verifyLabel, verifyOneLabel } from "../uploadText";
+import { albumDestination, albumProblemLine, cancelAllPrompt, cancelLabel, countsLine, finishLine, needsCancelConfirm, progressLine, retryCanceledLabel, rowLabel, skippedNote, stallNotice, tabTitle, uploadingTitle, verifyLabel, verifyOneLabel } from "../uploadText";
 
 const small = "h-8 rounded-full px-3 text-[0.8125rem] font-medium text-muted hover:bg-surface hover:text-fg";
 
@@ -96,9 +96,35 @@ function useUsage(active: boolean, hasItems: boolean): MyUsage | null {
   return usage;
 }
 
+/** Photos that are in the library but did not make it into their album: said once per album, with a retry unless the album is gone. */
+function AlbumProblems({ problems, queue }: { problems: readonly AlbumProblem[]; queue: UploadQueue }) {
+  if (problems.length === 0) return null;
+  const retryable = problems.some((p) => !p.gone);
+  return (
+    <div className="mx-4 my-3 rounded-xl bg-surface p-3 text-sm" role="alert">
+      {problems.map((p) => (
+        <p key={p.albumId} className="[overflow-wrap:anywhere]">
+          <strong>{albumProblemLine(p)}</strong>
+          {p.message && !p.gone && <span className="block text-muted">{p.message}</span>}
+        </p>
+      ))}
+      <div className="mt-2 flex flex-wrap gap-2">
+        {retryable && (
+          <button type="button" className="h-8 rounded-full bg-accent px-3 text-[0.8125rem] font-medium text-on-accent" onClick={() => queue.retryAlbumAdds()}>
+            Retry
+          </button>
+        )}
+        <button type="button" className={small} onClick={() => queue.dismissAlbumProblems()}>
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Bottom-corner list of the current upload batch with an overall summary: a card above the tab bar on a phone. */
 export function UploadTray() {
-  const { items, summary, queue } = useUploads();
+  const { items, summary, queue, albumProblems } = useUploads();
   const [open, setOpen] = useState(true);
   const [confirming, setConfirming] = useState(false);
   const reduce = useReducedMotion();
@@ -112,7 +138,24 @@ export function UploadTray() {
   useEffect(() => {
     if (!summary.active) setConfirming(false); // a prompt left over from a batch that ended must not greet the next one
   }, [summary.active]);
-  if (items.length === 0) return null;
+  const destinations = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const i of items) if (i.album) byId.set(i.album.id, i.album.title);
+    return [...byId.values()];
+  }, [items]);
+  if (items.length === 0 && albumProblems.length === 0) return null;
+  if (items.length === 0) {
+    // Everything was cleared but photos still could not be added to an album: that stays until it is retried or dismissed.
+    return (
+      <section
+        aria-label="Uploads"
+        className="fixed right-3 left-3 z-30 overflow-hidden rounded-card border border-line bg-card shadow-float md:right-4 md:left-auto md:w-[24rem]"
+        style={{ bottom: "calc(max(var(--tabbar-h, 0px), var(--selbar-h, 0px)) + 4.5rem)" }}
+      >
+        <AlbumProblems problems={albumProblems} queue={queue} />
+      </section>
+    );
+  }
 
   // Files are being read but none is sending yet.
   const reading = !items.some((i) => i.status === "uploading") && items.some((i) => i.status === "hashing");
@@ -148,6 +191,7 @@ export function UploadTray() {
             </strong>
             {counts && !summary.active && <div className="text-[0.8125rem] text-muted">{counts}</div>}
           </div>
+          {destinations.length > 0 && <div className="truncate text-[0.8125rem] text-muted">{albumDestination(destinations, summary.active)}</div>}
           {summary.active && (
             <div className={cn("text-[0.8125rem] tabular-nums", stall ? "text-danger" : "text-muted")}>
               {stall ?? progressLine(summary, stats.speed, stats.eta, reading)}
@@ -224,6 +268,7 @@ export function UploadTray() {
       {summary.known > 0 && (
         <p className="mx-4 mb-2 text-[0.8125rem] text-muted">{skippedNote}</p>
       )}
+      <AlbumProblems problems={albumProblems} queue={queue} />
       {summary.blocked && (
         <div className="mx-4 mb-3 rounded-xl bg-surface p-3 text-sm" role="alert">
           <strong>{blockText(summary.blocked)}</strong>

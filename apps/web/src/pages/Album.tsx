@@ -1,5 +1,6 @@
-import { CheckSquare, ImagePlus, Images, MoreHorizontal, Pencil, Play, Share2, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import { CheckSquare, FolderUp, ImagePlus, ImageUp, Images, MoreHorizontal, Pencil, Play, Share2, SlidersHorizontal, Sparkles, Trash2, Upload } from "lucide-react";
+import { AnimatePresence } from "motion/react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, ApiError, isScope, type Album as AlbumData, type AssetListItem, type SmartRules } from "../api";
 import { useAuth } from "../auth";
@@ -22,6 +23,10 @@ import { similarUrl } from "../searchText";
 import { dateRange, hiddenNote, photoCount } from "../albumText";
 import { useSelection } from "../selection";
 import { PageHeader } from "../shell/PageHeader";
+import { useUploadPicker } from "../shell/UploadPicker";
+import { DropOverlay, useFileDrop } from "../upload/FileDrop";
+import { useUploads } from "../upload/UploadProvider";
+import { dropToAlbumLabel } from "../uploadText";
 import { useAssetPages } from "../useAssetPages";
 import { useSlideshow } from "../slideshow/SlideshowHost";
 import { scopeSource } from "../slideshow/sources";
@@ -54,6 +59,8 @@ function AlbumView({ id }: { id: string }) {
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<number | null>(null);
   const { toast, show } = useToast();
+  const { queue } = useUploads();
+  const picker = useUploadPicker();
 
   const fetchPage = useCallback(
     (cursor: string | null) => api.listAlbumAssets(id, { cursor, limit: PAGE }),
@@ -112,6 +119,44 @@ function AlbumView({ id }: { id: string }) {
   useEffect(() => {
     void loadAlbum();
   }, [loadAlbum]);
+
+  // Photos uploaded into this album show up without a reload: look again shortly after the first, then at most every 3 s. Not while
+  // selecting or in the viewer (the list swap would lose the place): that waits until they end.
+  const regular = !!album && !album.smart;
+  const target = useMemo(() => (album && !album.smart ? { id, title: album.title } : undefined), [album, id]);
+  const dirty = useRef(false);
+  const busyView = open !== null || sel.selecting;
+  const refreshNow = useCallback(() => {
+    dirty.current = false;
+    reset();
+    void loadAlbum();
+  }, [reset, loadAlbum]);
+  const viewing = useRef(busyView);
+  useEffect(() => {
+    viewing.current = busyView;
+  }, [busyView]);
+  useEffect(() => {
+    if (!regular) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let last = 0;
+    const off = queue.onAlbumAdded((albumId) => {
+      if (albumId !== id) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        last = Date.now();
+        if (viewing.current) dirty.current = true;
+        else refreshNow();
+      }, Math.max(400, last + 3000 - Date.now()));
+    });
+    return () => {
+      off();
+      clearTimeout(timer);
+    };
+  }, [queue, id, regular, refreshNow]);
+  useEffect(() => {
+    if (!busyView && dirty.current) refreshNow();
+  }, [busyView, refreshNow]);
+  const { dragging, dropProps } = useFileDrop(target ? (files) => picker.add(files, target) : undefined);
 
   async function save(patch: { title: string; description: string | null }) {
     setBusy(true);
@@ -276,7 +321,7 @@ function AlbumView({ id }: { id: string }) {
   const pill = buttonVariants({ variant: "secondary", size: "sm" });
 
   return (
-    <>
+    <div data-album-drop="" {...dropProps}>
       <PageHeader
         title={album.title}
         back={{ to: "/albums", label: "Albums" }}
@@ -289,6 +334,16 @@ function AlbumView({ id }: { id: string }) {
               <Button size="icon" variant="ghost" aria-label="Add photos" onClick={() => setAdding(true)}>
                 <ImagePlus />
               </Button>
+            )}
+            {target && (
+              <UploadToAlbum
+                target={target}
+                trigger={
+                  <Button size="icon" variant="ghost" aria-label="Upload to this album">
+                    <Upload />
+                  </Button>
+                }
+              />
             )}
             <Menu
               label="Album"
@@ -445,15 +500,26 @@ function AlbumView({ id }: { id: string }) {
           icon={Images}
           title={album.smart ? "No photo matches these rules" : "This album is empty"}
           action={
-            !album.smart && (
-              <Button variant="primary" onClick={() => setAdding(true)}>
-                <ImagePlus />
-                Add photos
-              </Button>
+            target && (
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button variant="primary" onClick={() => setAdding(true)}>
+                  <ImagePlus />
+                  Add photos
+                </Button>
+                <UploadToAlbum
+                  target={target}
+                  trigger={
+                    <Button variant="secondary">
+                      <Upload />
+                      Upload
+                    </Button>
+                  }
+                />
+              </div>
             )
           }
         >
-          {album.smart ? "It fills by itself when photos match." : "Add photos from your library."}
+          {album.smart ? "It fills by itself when photos match." : "Add photos from your library, or upload new ones."}
         </Empty>
       ) : (
         <div className="md:px-8">
@@ -527,8 +593,26 @@ function AlbumView({ id }: { id: string }) {
         />
       )}
       {adding && <PhotoPicker albumId={id} onCancel={() => setAdding(false)} onAdded={(n) => void onPhotosAdded(n)} />}
+      <AnimatePresence>{dragging && target && <DropOverlay label={dropToAlbumLabel(target.title)} />}</AnimatePresence>
       {toast}
-    </>
+    </div>
+  );
+}
+
+/** "Upload" for a regular album: photos or a whole folder, through the app's one picker, into this album. */
+function UploadToAlbum({ target, trigger }: { target: { id: string; title: string }; trigger: ReactNode }) {
+  const { pick } = useUploadPicker();
+  return (
+    <Menu label="Upload to this album" trigger={trigger} align="end">
+      <MenuItem onSelect={() => pick("files", target)}>
+        <ImageUp />
+        Photos and videos
+      </MenuItem>
+      <MenuItem onSelect={() => pick("folder", target)}>
+        <FolderUp />
+        A folder
+      </MenuItem>
+    </Menu>
   );
 }
 

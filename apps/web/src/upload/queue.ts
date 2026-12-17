@@ -29,12 +29,38 @@ export interface UploadItem {
   precheck?: "todo" | "done" | "never";
   /** Google Takeout: builds the metadata sent with this file's check call (read when the file is reached, not up front). */
   takeout?: () => Promise<CheckRequest["takeout"]>;
+  /** The album this file goes into once it is in the library (new, a duplicate, or skipped by the pre-check). Kept through every retry. */
+  album?: AlbumTarget;
+}
+
+/** An album a batch of uploads is for: the title is only for showing. */
+export interface AlbumTarget {
+  id: string;
+  title: string;
+}
+
+/** Photos that are in the library but could not be put into their album: kept until retried or dismissed. */
+export interface AlbumProblem {
+  albumId: string;
+  title: string;
+  /** How many photos. */
+  count: number;
+  /** The album is gone (404): retrying cannot help. */
+  gone: boolean;
+  /** The server's words, for a failure other than a missing album. */
+  message?: string;
 }
 
 export interface QueueDeps {
   api: Pick<Api, "checkUpload" | "putPart" | "completeUpload"> & Partial<Pick<Api, "checkKnown">>;
   /** The "skip files that match by name, size and date" setting, read when files are added. Without `api.checkKnown` there is no pre-check at all. */
   precheckEnabled?: () => boolean;
+  /** Puts photos (asset ids) into an album; adding one that is already there is harmless. Without it, an album target is ignored. */
+  addToAlbum?: (albumId: string, ids: string[]) => Promise<unknown>;
+  /** How long finished photos of an album are collected before they are added together. */
+  albumFlushMs?: number;
+  /** Photos of one album that are added at once without waiting for the timer. */
+  albumBatchSize?: number;
   /** Best effort, fire and forget: tells the server to drop the unfinished upload of a file cancelled after its check returned an `upload_id`. Failures are ignored. */
   abortUpload?: (uploadId: string) => Promise<unknown>;
   /** `signal` aborts the read (the hash worker is terminated). */
@@ -144,6 +170,14 @@ export class UploadQueue {
   private precheckOff = false;
   private listeners = new Set<() => void>();
   private doneListeners = new Set<(item: UploadItem) => void>();
+  private albumListeners = new Set<(albumId: string, count: number) => void>();
+  /** Finished photos waiting to be added to their album, per album (a set: the same asset twice is one add). */
+  private albumPending = new Map<string, { title: string; ids: Set<string> }>();
+  private albumTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Albums the server said do not exist (404): reported once, nothing more is sent to them. */
+  private albumGone = new Set<string>();
+  private problems = new Map<string, AlbumProblem & { ids: Set<string> }>();
+  private problemSnapshot: readonly AlbumProblem[] = [];
   private snapshot: readonly UploadItem[] = [];
   private readonly parts: Semaphore;
   private readonly fileLimit: number;
@@ -181,8 +215,20 @@ export class UploadQueue {
     return () => void this.doneListeners.delete(l);
   }
 
-  /** `takeoutOf`: for a Google Takeout import, how to build the metadata that travels with each file (see `takeout.ts`). */
-  add(files: File[], takeoutOf?: (f: File) => Promise<CheckRequest["takeout"]>) {
+  /** Called after photos were added to an album (`count` of them, new to it or not), so a page showing it can look again. */
+  onAlbumAdded(l: (albumId: string, count: number) => void) {
+    this.albumListeners.add(l);
+    return () => void this.albumListeners.delete(l);
+  }
+
+  /** What could not be added to an album (a stable array between changes, for `useSyncExternalStore`). */
+  getAlbumProblems = () => this.problemSnapshot;
+
+  /**
+   * `takeoutOf`: for a Google Takeout import, how to build the metadata that travels with each file (see `takeout.ts`).
+   * `album`: every file that ends up in the library is also added to this album. Takeout has its own album handling and takes none.
+   */
+  add(files: File[], takeoutOf?: (f: File) => Promise<CheckRequest["takeout"]>, album?: AlbumTarget) {
     if (this.items.length === 0) {
       this.activeMs = 0; // a new batch from an empty tray; files added mid-batch extend the same one
       this.precheckAnswered = false;
@@ -198,6 +244,7 @@ export class UploadQueue {
         // An empty file fails at its read, and a zero date is a browser that does not know it: neither can match anything.
         precheck: ask && file.size > 0 && file.lastModified > 0 ? "todo" : "never",
         ...(takeoutOf ? { takeout: () => takeoutOf(file) } : {}),
+        ...(album && !takeoutOf ? { album } : {}),
       });
     }
     this.emit();
@@ -306,6 +353,23 @@ export class UploadQueue {
     );
     this.emit();
     this.pump();
+  }
+
+  /** Try again the photos that could not be added to an album (not those of a deleted album). */
+  retryAlbumAdds() {
+    for (const [albumId, p] of [...this.problems]) {
+      if (p.gone) continue;
+      this.problems.delete(albumId);
+      for (const id of p.ids) this.queueAlbumAdd(albumId, p.title, id);
+    }
+    this.publishProblems();
+    this.flushAlbums();
+  }
+
+  /** Forget what could not be added to albums. */
+  dismissAlbumProblems() {
+    this.problems.clear();
+    this.publishProblems();
   }
 
   /** Drop finished entries (done, duplicate, known, failed, stopped, canceled) from the list. */
@@ -446,12 +510,80 @@ export class UploadQueue {
     });
     this.prechecking = false;
     this.emit();
+    for (const i of this.items) if (at.has(i.id) && i.status === "known") this.toAlbum(i);
     this.pump();
   }
 
   private set(id: number, p: Partial<UploadItem>) {
     const cur = this.current(id);
     if (cur) this.patch(cur, p);
+  }
+
+  /** A file that is in the library and has an album target: its photo is added to that album, in a batch with the others finishing about now. */
+  private toAlbum(item: UploadItem | undefined) {
+    if (!item?.album || !item.assetId || !this.deps.addToAlbum) return;
+    this.queueAlbumAdd(item.album.id, item.album.title, item.assetId);
+    const waiting = this.albumPending.get(item.album.id);
+    if (waiting && waiting.ids.size >= (this.deps.albumBatchSize ?? ALBUM_BATCH)) void this.addBatch(item.album.id);
+    else this.albumTimer ??= setTimeout(() => this.flushAlbums(), this.deps.albumFlushMs ?? ALBUM_FLUSH_MS);
+  }
+
+  private queueAlbumAdd(albumId: string, title: string, assetId: string) {
+    if (this.albumGone.has(albumId)) {
+      this.noteProblem(albumId, title, [assetId], true); // already known to be gone: counted, not sent
+      return;
+    }
+    const waiting = this.albumPending.get(albumId) ?? { title, ids: new Set<string>() };
+    waiting.ids.add(assetId);
+    this.albumPending.set(albumId, waiting);
+  }
+
+  private flushAlbums() {
+    clearTimeout(this.albumTimer);
+    this.albumTimer = undefined;
+    for (const albumId of [...this.albumPending.keys()]) void this.addBatch(albumId);
+  }
+
+  /** One request for what has collected for an album, tried a few times; a missing album (404) or another refusal is not retried. */
+  private async addBatch(albumId: string) {
+    const waiting = this.albumPending.get(albumId);
+    const add = this.deps.addToAlbum;
+    if (!waiting || !add) return;
+    this.albumPending.delete(albumId);
+    const ids = [...waiting.ids];
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await add(albumId, ids);
+        this.albumListeners.forEach((l) => l(albumId, ids.length));
+        return;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) {
+          this.albumGone.add(albumId);
+          this.noteProblem(albumId, waiting.title, ids, true);
+          return;
+        }
+        if (attempt >= ALBUM_ATTEMPTS || !retryable(e)) {
+          this.noteProblem(albumId, waiting.title, ids, false, e instanceof Error ? e.message : undefined);
+          return;
+        }
+        await this.delay(attempt);
+      }
+    }
+  }
+
+  private noteProblem(albumId: string, title: string, ids: string[], gone: boolean, message?: string) {
+    const p = this.problems.get(albumId) ?? { albumId, title, count: 0, gone, ids: new Set<string>() };
+    for (const id of ids) p.ids.add(id);
+    p.count = p.ids.size;
+    p.gone = p.gone || gone;
+    if (message) p.message = message;
+    this.problems.set(albumId, p);
+    this.publishProblems();
+  }
+
+  private publishProblems() {
+    this.problemSnapshot = [...this.problems.values()].map(({ albumId, title, count, gone, message }) => ({ albumId, title, count, gone, ...(message ? { message } : {}) }));
+    this.listeners.forEach((l) => l());
   }
 
   private fail(id: number, e: unknown) {
@@ -495,6 +627,7 @@ export class UploadQueue {
       if (signal.aborted) return; // canceled while the server was answering: never ready, never a duplicate row
       if (check.status === "exists") {
         this.set(id, { status: "duplicate", progress: 1, assetId: check.asset_id });
+        this.toAlbum(this.current(id));
         return;
       }
       if (!this.current(id)) return; // cleared meanwhile
@@ -569,12 +702,17 @@ export class UploadQueue {
       if (done) {
         const item = this.patch(done, { status: "done", progress: 1, assetId: asset_id });
         this.doneListeners.forEach((l) => l(item));
+        this.toAlbum(item);
       }
     } catch (e) {
       if (!signal.aborted) this.fail(id, e);
     }
   }
 }
+
+const ALBUM_ATTEMPTS = 3;
+const ALBUM_FLUSH_MS = 500;
+const ALBUM_BATCH = 200;
 
 type UploadPlan = Extract<CheckResponse, { status: "upload" }>;
 

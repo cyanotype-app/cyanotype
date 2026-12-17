@@ -247,6 +247,11 @@ errors, 408/429/5xx), shows per-file status and an overall summary in a tray tha
 within the app, and asks for confirmation if you close the tab mid-upload. Closing it anyway is safe: opening the
 same files later resumes from the parts S3 already has.
 
+An album page has its own **Upload** button (and takes dropped files): the batch is then tied to that album, and every file
+that ends up in the library (uploaded now, an exact duplicate, or skipped by the name / size / date check) is also added to
+the album through the ordinary add-to-album API, in groups. A file retried from the tray (Retry, Verify) keeps its album;
+failed or canceled files are not added. Google Takeout imports never take an album target.
+
 ### Skipping files that are already there
 
 Reading a file to hash it is most of what an upload does, and re-running an upload of a folder that is mostly in the library would
