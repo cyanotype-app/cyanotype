@@ -348,20 +348,22 @@ pub async fn apply(db: &PgPool, storage: &Storage, asset_id: Uuid) -> Result<App
     Ok(done)
 }
 
-/// The album of this owner called `title` (made when there is none; two jobs at once make one), and the photo in it. True when
-/// the photo was added now.
-async fn add_to_album(db: &PgPool, owner: Uuid, asset: Uuid, title: &str) -> Result<bool> {
+/// The album of this owner called `title` (made when there is none; two callers at once make one), and the photo in it. True when
+/// the photo was added now. Only an ordinary album is used: a smart album of the same title has no members of its own. `asset`
+/// is the visible photo (the primary of a RAW + JPEG pair). Also used by the one-request upload (`POST /assets/upload`).
+pub async fn add_to_album(db: &PgPool, owner: Uuid, asset: Uuid, title: &str) -> Result<bool> {
     let mut tx = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("takeout-album:{owner}:{title}"))
         .execute(&mut *tx)
         .await?;
-    let existing: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM albums WHERE owner_id = $1 AND title = $2 ORDER BY created_at, id LIMIT 1")
-            .bind(owner)
-            .bind(title)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM albums WHERE owner_id = $1 AND title = $2 AND rules IS NULL ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(owner)
+    .bind(title)
+    .fetch_optional(&mut *tx)
+    .await?;
     let album = match existing {
         Some(a) => a,
         None => {

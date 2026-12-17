@@ -124,6 +124,9 @@ async fn main() -> Result<()> {
         state.purge_wake.clone(),
     );
 
+    // Bodies of one-request uploads that a previous process was receiving when it died.
+    routes::clear_spool();
+
     let app = Router::new()
         .route("/healthz", get(http::healthz))
         .merge(routes::routes());

@@ -31,6 +31,7 @@ const ROUTES: &[(&str, &str, Who)] = &[
     ("POST", "/assets/check", Import),
     ("POST", "/assets/check/known", Import),
     ("POST", "/assets/complete", Import),
+    ("POST", "/assets/upload", Import),
     ("PUT", "/assets/uploads/{upload_id}/parts/{number}", Import),
     ("DELETE", "/assets/uploads/{upload_id}", Import),
     ("GET", "/assets/count", Import),

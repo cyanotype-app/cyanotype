@@ -86,6 +86,9 @@ mod shares;
 mod similar;
 #[cfg(test)]
 mod similar_tests;
+mod single_upload;
+#[cfg(test)]
+mod single_upload_tests;
 mod slideshow;
 #[cfg(test)]
 mod slideshow_tests;
@@ -128,6 +131,8 @@ mod zip;
 #[cfg(test)]
 mod zip_tests;
 
+pub use single_upload::clear_spool;
+
 use crate::AppState;
 use cyanotype_service::{ApiError, ApiResult, AuthUser, ImportUser, Unlock};
 
@@ -160,6 +165,7 @@ fn routes_with(share_state: share_public::ShareState) -> Router<AppState> {
             post(known::known).layer(DefaultBodyLimit::max(known::BODY_LIMIT)),
         )
         .route("/assets/complete", post(complete))
+        .route("/assets/upload", post(single_upload::upload))
         .route(
             "/assets/takeout/plan",
             post(takeout::make_plan).layer(takeout::body_limit()),
@@ -543,18 +549,7 @@ async fn check(
     // The account's limits (docs/admin.md, "Limits"), checked under a per-account lock that is held until the `uploads` row
     // exists, so concurrent uploads cannot each fit while together passing a limit.
     let mut tx = s.db.begin().await?;
-    limits::lock_account_uploads(&mut tx, user.id).await?;
-    let in_trash: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM assets WHERE owner_id = $1 AND sha256 = $2 AND deleted_at IS NOT NULL)",
-    )
-    .bind(user.id)
-    .bind(&sha[..])
-    .fetch_one(&mut *tx)
-    .await?;
-    if let Some(refusal) = limits::check_new_upload(&mut tx, user.id, &sha[..], req.size_bytes, in_trash).await? {
-        metrics::global().count("uploads.refused", 1, &[("reason", refusal_reason(&refusal))]);
-        return Err(limit_error(&refusal));
-    }
+    enforce_limits(&mut tx, user.id, &sha[..], req.size_bytes).await?;
 
     if let Some(resp) = resume_upload(&s, &mut tx, user.id, &sha[..], &req).await? {
         return Ok(Json(resp));
@@ -568,12 +563,7 @@ async fn check(
     // The object describes itself (name, owner, upload time, client mtime) so `cyanotype reindex` can rebuild its
     // row from the bucket alone. It is set here, on CreateMultipartUpload, so no client ever has to send it and
     // presigned part URLs are unaffected. A multipart upload started before this shipped simply lacks it.
-    let metadata = objmeta::encode(&objmeta::OriginalMeta {
-        name: Some(req.filename.clone()),
-        owner: Some(user.id),
-        created_at: Some(OffsetDateTime::now_utc()),
-        file_modified_at: req.file_modified_at,
-    });
+    let metadata = original_metadata(user.id, &req.filename, req.file_modified_at);
     let upload_id = s.storage.create_multipart(&key, &content_type, metadata).await?;
     let n_parts = ((req.size_bytes + PART_SIZE - 1) / PART_SIZE) as i32;
     let parts = part_urls(
@@ -609,6 +599,38 @@ async fn check(
         parts,
         uploaded: Vec::new(),
     }))
+}
+
+/// The account's limits for a new upload of `size` bytes with hash `sha`, under the per-account lock (held until `tx` ends:
+/// insert the `uploads` row in it). A refusal is counted and answered as `limit_error` says.
+async fn enforce_limits(tx: &mut sqlx::PgConnection, owner: Uuid, sha: &[u8], size: i64) -> ApiResult<()> {
+    limits::lock_account_uploads(tx, owner).await?;
+    let in_trash: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM assets WHERE owner_id = $1 AND sha256 = $2 AND deleted_at IS NOT NULL)",
+    )
+    .bind(owner)
+    .bind(sha)
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(refusal) = limits::check_new_upload(tx, owner, sha, size, in_trash).await? {
+        metrics::global().count("uploads.refused", 1, &[("reason", refusal_reason(&refusal))]);
+        return Err(limit_error(&refusal));
+    }
+    Ok(())
+}
+
+/// What the original object says about itself (see `objmeta`), set when its multipart upload is created.
+fn original_metadata(
+    owner: Uuid,
+    filename: &str,
+    file_modified_at: Option<OffsetDateTime>,
+) -> std::collections::HashMap<String, String> {
+    objmeta::encode(&objmeta::OriginalMeta {
+        name: Some(filename.to_string()),
+        owner: Some(owner),
+        created_at: Some(OffsetDateTime::now_utc()),
+        file_modified_at,
+    })
 }
 
 fn refusal_reason(r: &limits::Refusal) -> &'static str {
@@ -938,16 +960,29 @@ struct UploadRow {
 /// forget the pending upload, atomically.
 async fn register_asset(db: &sqlx::PgPool, owner: Uuid, upload_id: &str, up: &UploadRow) -> ApiResult<Uuid> {
     let mut tx = db.begin().await?;
+    let (asset_id, _) = register_in(&mut tx, owner, upload_id, up).await?;
+    tx.commit().await?;
+    Ok(asset_id)
+}
+
+/// The body of [`register_asset`], in the caller's transaction. Also says whether the asset row is new (false: a trashed
+/// copy came back, or a concurrent upload of the same content inserted it first).
+async fn register_in(
+    tx: &mut sqlx::PgConnection,
+    owner: Uuid,
+    upload_id: &str,
+    up: &UploadRow,
+) -> ApiResult<(Uuid, bool)> {
     // A concurrent upload of the same content may have won; either way return the single asset.
     // A trashed row is revived. One whose purge was queued meanwhile is left alone (the WHERE matches nothing),
     // so the upload fails with a retryable conflict instead of reviving a half-deleted asset.
-    let revived: Option<(Uuid,)> = sqlx::query_as(
+    let revived: Option<(Uuid, bool)> = sqlx::query_as(
         "INSERT INTO assets (owner_id, sha256, original_key, original_name, content_type, size_bytes, file_modified_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7)
          ON CONFLICT (owner_id, sha256) DO UPDATE
             SET deleted_at = NULL, file_modified_at = coalesce(assets.file_modified_at, EXCLUDED.file_modified_at)
             WHERE assets.purging_at IS NULL
-         RETURNING id",
+         RETURNING id, (xmax = 0)",
     )
     .bind(owner)
     .bind(&up.sha256)
@@ -958,7 +993,7 @@ async fn register_asset(db: &sqlx::PgPool, owner: Uuid, upload_id: &str, up: &Up
     .bind(up.file_modified_at)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((asset_id,)) = revived else {
+    let Some((asset_id, inserted)) = revived else {
         return Err(purging_conflict());
     };
     // A trashed RAW + JPEG pair comes back as a whole, whichever of the two was uploaded again.
@@ -984,8 +1019,7 @@ async fn register_asset(db: &sqlx::PgPool, owner: Uuid, upload_id: &str, up: &Up
         .bind(up.size_bytes.max(0))
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    Ok(asset_id)
+    Ok((asset_id, inserted))
 }
 
 fn purging_conflict() -> ApiError {
