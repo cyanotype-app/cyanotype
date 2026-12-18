@@ -19,12 +19,33 @@ const EVERY: Duration = Duration::from_secs(3600);
 /// When a purge could not finish (storage down), try again sooner than the hourly cadence.
 const RETRY_PURGE_AFTER: Duration = Duration::from_secs(300);
 
+/// Abort one pending upload in storage and forget its row; false when the row is already gone. The row stays locked
+/// meanwhile, so the stale sweep, `DELETE /assets/uploads/{id}` and a `complete` registering the same upload cannot
+/// interleave: whoever holds the lock decides, and a `complete` that loses finds its parts gone and answers 404.
+pub async fn abort_upload(db: &PgPool, storage: &Storage, upload_id: &str) -> anyhow::Result<bool> {
+    let mut tx = db.begin().await?;
+    let key: Option<String> = sqlx::query_scalar("SELECT key FROM uploads WHERE upload_id = $1 FOR UPDATE")
+        .bind(upload_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(key) = key else { return Ok(false) };
+    // Already completed or expired in storage counts as aborted (`abort_multipart` ignores NoSuchUpload), so a retry
+    // after a lost response, or a race with `complete`, cannot leave the row behind.
+    storage.abort_multipart(&key, upload_id).await?;
+    sqlx::query("DELETE FROM uploads WHERE upload_id = $1")
+        .bind(upload_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Abort and forget uploads idle for more than `retention_days`. Returns how many were removed.
 pub async fn sweep(db: &PgPool, storage: &Storage, retention_days: i32) -> anyhow::Result<usize> {
     let mut removed = 0;
     loop {
-        let stale: Vec<(String, String)> = sqlx::query_as(
-            "SELECT upload_id, key FROM uploads WHERE created_at < now() - make_interval(days => $1) LIMIT $2",
+        let stale: Vec<String> = sqlx::query_scalar(
+            "SELECT upload_id FROM uploads WHERE created_at < now() - make_interval(days => $1) LIMIT $2",
         )
         .bind(retention_days)
         .bind(BATCH)
@@ -34,14 +55,10 @@ pub async fn sweep(db: &PgPool, storage: &Storage, retention_days: i32) -> anyho
             return Ok(removed);
         }
         let mut progressed = false;
-        for (upload_id, key) in &stale {
-            match storage.abort_multipart(key, upload_id).await {
-                Ok(()) => {
-                    sqlx::query("DELETE FROM uploads WHERE upload_id = $1")
-                        .bind(upload_id)
-                        .execute(db)
-                        .await?;
-                    removed += 1;
+        for upload_id in &stale {
+            match abort_upload(db, storage, upload_id).await {
+                Ok(gone) => {
+                    removed += usize::from(gone);
                     progressed = true;
                 }
                 Err(e) => tracing::warn!(error = ?e, upload_id, "could not abort stale upload"),

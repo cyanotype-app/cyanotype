@@ -62,10 +62,12 @@ pub async fn run_loop(ctx: Arc<Ctx>, model: &'static Model) {
                     people_made = r.created,
                     grouped = r.grouped,
                     left = r.left,
+                    repaired = r.repaired,
                     "faces grouped into people"
                 );
                 m.count("people.assigned", r.assigned as u64, &[]);
                 m.count("people.created", r.created as u64, &[]);
+                m.count("people.repaired", r.repaired as u64, &[]);
                 m.gauge("people.ungrouped_faces", r.left as f64, &[]);
             }
             Err(e) => tracing::warn!(user_id = %owner, error = %format!("{e:#}"), "grouping faces into people failed"),

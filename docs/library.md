@@ -761,7 +761,7 @@ query ──> understand dates/places ──> assets service: tokenizers + ONNX 
   models' vectors stay** until every photo has one from the configured model, and then the worker deletes them
   ("Changing the search model" below). Search only reads vectors of the model it is using, so two vector spaces never mix.
 - **Job priority.** `jobs.priority` (smallint, default 0, lower first) orders the claim: `ORDER BY priority, run_after, id`
-  with the index `jobs_claim_idx (kind, priority, run_after, id) WHERE state = 'queued'`. Migration 0012 backfills one embed
+  with the index `jobs_claim_idx (kind, priority, run_after, id) WHERE state = 'queued'` (the claim reads queued and stale-running jobs as two branches merged in that order, so the index serves the queued one). Migration 0012 backfills one embed
   job per existing photo at priority 10 (`ON CONFLICT DO NOTHING`, so running it twice adds nothing). LISTEN/NOTIFY is
   unchanged.
 - **Text side (assets service).** `tokenizers` turns the query into the model's tokens (SigLIP 2: Gemma's, lower-cased,
@@ -1011,7 +1011,7 @@ vectors, 8 years of dates, 3 cameras, 40 places, GPS on half, JPEG/HEIC/RAW, 10 
 `search_performance_on_50k_photos` (ignored; `PERF_DATABASE_URL=... cargo test --release -p cyanotype-assets
 search_performance -- --ignored --nocapture`) times the whole request path of `GET /assets/search` (query vector in, the
 60 items with their thumbnail URLs out; the text model is not in this number, it adds ~10 ms) for 40 queries each, on
-`pgvector/pgvector:pg17` (pgvector 0.8.7) in a container limited to 768 MB with the production flags
+`pgvector/pgvector:0.8.7-pg17` in a container limited to 768 MB with the production flags
 (`shared_buffers=192MB`), after a `VACUUM ANALYZE`, on this 4-core host shared with other work. Query vectors are means of
 40 random photos (a point between photos, as a text query is; a photo's own vector is an easier case for latency and a
 noisy one for recall, because its topic-mates are near-ties).
