@@ -1,0 +1,23 @@
+{
+  "name": "[Cyanotype] Job listener reconnecting",
+  "type": "query alert",
+  "query": "sum(last_30m):sum:cyanotype.queue.listener_reconnects{*}.as_count() > 10",
+  "message": "{{#is_alert}}The worker's Postgres LISTEN connection dropped more than 10 times in 30 minutes.{{/is_alert}}\nJobs are still picked up (every loop polls every 30 s and every reconnect wakes them all), but each one waits up to the poll interval instead of starting at once. Look at the worker's warnings in Logs (`job listener failed`), the database's connection limits and any pooler in between (a transaction-mode pooler cannot carry LISTEN). Thresholds are untuned guesses.",
+  "tags": [
+    "team:cyanotype",
+    "app:cyanotype",
+    "service:cyanotype-worker"
+  ],
+  "priority": null,
+  "options": {
+    "thresholds": {
+      "critical": 10,
+      "warning": 3
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "notify_audit": false,
+    "require_full_window": false,
+    "renotify_interval": 0
+  }
+}
