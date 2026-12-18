@@ -607,3 +607,151 @@ describe("summarize bytes", () => {
     expect(summarize([f(100, "canceled", 0)])).toMatchObject({ active: false, done: 0, failed: 0 });
   });
 });
+
+describe("UploadQueue cancel gives up the server upload", () => {
+  const holdParts = () => {
+    const open: (() => void)[] = [];
+    const putPart = vi.fn(async (_url: string, _blob: Blob, o?: { signal?: AbortSignal }) => {
+      await new Promise<void>((resolve, reject) => {
+        open.push(resolve);
+        o?.signal?.addEventListener("abort", () => reject(new ApiError(0, "Upload canceled.")));
+      });
+      return { etag: '"e"' };
+    });
+    return { putPart, release: () => open.splice(0).forEach((r) => r()) };
+  };
+  const statuses = (q: UploadQueue) => q.getSnapshot().map((i) => i.status);
+  /** Each file gets its own upload id: up-<size>. */
+  const perFile = vi.fn(async (r: { size_bytes: number }): Promise<CheckResponse> => ({
+    status: "upload",
+    upload_id: `up-${r.size_bytes}`,
+    part_size: 10,
+    parts: [{ number: 1, url: "/p/1" }],
+    uploaded: [],
+  }));
+
+  it("aborts the upload of a ready file, and of an uploading one, each with its own id", async () => {
+    const h = holdParts();
+    const abortUpload = vi.fn(async () => {});
+    const { q } = setup({ checkUpload: perFile, putPart: h.putPart }, { fileConcurrency: 1, readConcurrency: 2, abortUpload });
+    q.add([file("a.jpg", 5), file("b.jpg", 6)]);
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["uploading", "ready"]));
+    q.cancel(q.getSnapshot()[1]!.id);
+    expect(abortUpload).toHaveBeenCalledTimes(1);
+    expect(abortUpload).toHaveBeenLastCalledWith("up-6");
+    q.cancel(q.getSnapshot()[0]!.id);
+    expect(abortUpload).toHaveBeenCalledTimes(2);
+    expect(abortUpload).toHaveBeenLastCalledWith("up-5");
+    await settle(q);
+    expect(abortUpload).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancelAll aborts every open upload once, and a second cancel does nothing more", async () => {
+    const h = holdParts();
+    const abortUpload = vi.fn(async () => {});
+    const { q } = setup({ checkUpload: perFile, putPart: h.putPart }, { fileConcurrency: 1, readConcurrency: 3, readAhead: 3, abortUpload });
+    q.add([file("a.jpg", 5), file("b.jpg", 6), file("c.jpg", 7)]);
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["uploading", "ready", "ready"]));
+    q.cancelAll();
+    q.cancelAll();
+    expect(abortUpload.mock.calls.map((c) => (c as unknown[])[0]).sort()).toEqual(["up-5", "up-6", "up-7"]);
+  });
+
+  it("does not call it for files that are queued or being read, nor for a duplicate", async () => {
+    const abortUpload = vi.fn(async () => {});
+    let release: () => void = () => {};
+    const hash = vi.fn((_f: File, _p: (n: number) => void, signal?: AbortSignal) =>
+      new Promise<string>((resolve, reject) => {
+        release = () => resolve(sha);
+        signal?.addEventListener("abort", () => reject(new Error("Upload canceled.")));
+      }),
+    );
+    const { q } = setup({ checkUpload: vi.fn(async () => ({ status: "exists" as const, asset_id: "a1" })) }, { hash, readConcurrency: 1, fileConcurrency: 1, abortUpload });
+    q.add([file("a.jpg", 5), file("b.jpg", 5), file("c.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["hashing", "hashing", "queued"]));
+    q.cancelAll();
+    release();
+    await settle(q);
+    expect(statuses(q)).toEqual(["canceled", "canceled", "canceled"]);
+    expect(abortUpload).not.toHaveBeenCalled();
+  });
+
+  it("aborts the session a check opened just as the file was canceled, but not a duplicate answer", async () => {
+    const abortUpload = vi.fn(async () => {});
+    let answer: (c: CheckResponse) => void = () => {};
+    const checkUpload = vi.fn(() => new Promise<CheckResponse>((r) => (answer = r)));
+    const { q } = setup({ checkUpload }, { abortUpload });
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)[0]).toBe("checking"));
+    q.cancel(q.getSnapshot()[0]!.id);
+    expect(abortUpload).not.toHaveBeenCalled(); // no upload id known yet
+    answer(await onePart());
+    await vi.waitFor(() => expect(abortUpload).toHaveBeenCalledWith("up1"));
+  });
+
+  it("is not called once completion has started, and the file ends up added", async () => {
+    const abortUpload = vi.fn(async () => {});
+    let finish: (v: { asset_id: string }) => void = () => {};
+    const completeUpload = vi.fn(() => new Promise<{ asset_id: string }>((r) => (finish = r)));
+    const { q } = setup({ completeUpload, checkUpload: onePart, putPart: vi.fn(async () => ({ etag: '"e"' })) }, { abortUpload });
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(completeUpload).toHaveBeenCalled());
+    q.cancel(q.getSnapshot()[0]!.id);
+    q.cancelAll();
+    finish({ asset_id: "A" });
+    await settle(q);
+    expect(statuses(q)).toEqual(["done"]);
+    expect(abortUpload).not.toHaveBeenCalled();
+  });
+
+  it("is not called for a failed or finished file, and a cancel after done does nothing", async () => {
+    const abortUpload = vi.fn(async () => {});
+    const { q } = setup({ putPart: vi.fn(async () => { throw new ApiError(400, "bad part"); }), checkUpload: onePart }, { abortUpload });
+    q.add([file("a.jpg", 5)]);
+    await settle(q);
+    expect(statuses(q)).toEqual(["failed"]);
+    q.cancelAll();
+    expect(abortUpload).not.toHaveBeenCalled();
+  });
+
+  it("ignores a failing or rejecting abort: the cancel stands, no upload error is shown, the queue goes on", async () => {
+    const h = holdParts();
+    for (const abortUpload of [vi.fn(async () => { throw new ApiError(500, "boom"); }), vi.fn(() => { throw new Error("sync"); })]) {
+      const { q } = setup({ checkUpload: onePart, putPart: h.putPart }, { abortUpload });
+      q.add([file("a.jpg", 5)]);
+      await vi.waitFor(() => expect(statuses(q)).toEqual(["uploading"]));
+      q.cancel(q.getSnapshot()[0]!.id);
+      await settle(q);
+      expect(q.getSnapshot()[0]).toMatchObject({ status: "canceled", error: undefined });
+      expect(abortUpload).toHaveBeenCalledWith("up1");
+    }
+  });
+
+  it("works without an abort function (older embedders)", async () => {
+    const h = holdParts();
+    const { q } = setup({ checkUpload: onePart, putPart: h.putPart });
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["uploading"]));
+    q.cancel(q.getSnapshot()[0]!.id);
+    expect(statuses(q)).toEqual(["canceled"]);
+  });
+
+  it("a retry after a cancel waits for the abort to land before it checks, so it cannot resume the session being dropped", async () => {
+    const h = holdParts();
+    const order: string[] = [];
+    let landed: () => void = () => {};
+    const abortUpload = vi.fn(() => new Promise<void>((r) => (landed = () => { order.push("abort landed"); r(); })));
+    const checkUpload = vi.fn(async (r: { size_bytes: number }) => { order.push("check"); return perFile(r); });
+    const { q } = setup({ checkUpload, putPart: h.putPart }, { abortUpload });
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["uploading"]));
+    const id = q.getSnapshot()[0]!.id;
+    q.cancel(id);
+    q.retry(id);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(checkUpload).toHaveBeenCalledTimes(1); // only the first check so far
+    landed();
+    await vi.waitFor(() => expect(checkUpload).toHaveBeenCalledTimes(2));
+    expect(order).toEqual(["check", "abort landed", "check"]);
+  });
+});

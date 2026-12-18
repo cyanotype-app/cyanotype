@@ -16,7 +16,7 @@ const UploadContext = createContext<UploadContextValue | null>(null);
  * between pages of the SPA, and a tab close is guarded while anything is in flight.
  */
 export function UploadProvider({ children, deps }: { children: ReactNode; deps?: QueueDeps }) {
-  const [queue] = useState(() => new UploadQueue(deps ?? { api, hash: hashFile }));
+  const [queue] = useState(() => new UploadQueue(deps ?? { api, hash: hashFile, abortUpload: api.abortUpload }));
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
   const summary = useMemo(() => ({ ...summarize(items), elapsedMs: queue.elapsedMs() }), [queue, items]);
 

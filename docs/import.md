@@ -227,6 +227,16 @@ answers 501 to `PutBucketCors`), so the web UI sends each part **through the ass
    (404 otherwise, same as unknown), `1 <= n <= n_parts`, and that `Content-Length` equals the expected size of
    that part (400 if missing or different; 413 if above the part size), relays the part to S3 `UploadPart` and
    answers `{"etag": "..."}` (502 if S3 fails). Then `POST /assets/complete` as before.
+4. **Cancelling** a file in the tray (one, or Cancel all) that already has an upload id (checked and waiting, or sending) calls
+   `DELETE /assets/uploads/{upload_id}`, best effort and without waiting: the multipart upload is aborted in storage and its row
+   removed, so the stored parts are freed and the declared bytes stop counting towards the quota and the daily cap at once
+   (instead of after the 7-day sweep). Same caller rules as the other upload routes (`import` or `full` scope, session): it
+   answers `204` when it removed the upload and `404` when there is nothing to remove (unknown id, someone else's, already
+   aborted or completed; the same answer for all, so ids cannot be probed). A client treats both as done. A call racing
+   `complete` leaves either a whole photo (the abort then finds nothing to abort) or no photo and no parts (`complete`
+   answers 404); never a photo with missing parts. A file whose completion has started is never aborted. If the call fails
+   (offline), the 7-day sweep is the backstop. `cyanotype import` does not call it: its Ctrl-C deliberately keeps the upload so
+   a re-run resumes it.
 
 Files are filtered by extension, not MIME type (browsers report an empty type for RAW): jpg, jpeg, png, webp,
 heic, heif, avif, dng, cr2, cr3, nef, nrw, arw, srf, sr2, raf, orf, rw2, rwl, pef, srw, 3fr, iiq, erf, kdc,
