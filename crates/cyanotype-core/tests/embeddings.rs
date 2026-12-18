@@ -108,13 +108,14 @@ async fn schema_holds_any_dimension_with_one_hnsw_index_per_model() {
         assert!(def.1.contains(&format!("halfvec({dim})")), "{}", def.1);
         assert!(def.1.contains(&format!("model = '{model}'")), "{}", def.1);
     }
-    // pgvector 0.8 is what has iterative index scans, which filtered searches rely on.
+    // pgvector 0.8 is what has iterative index scans, which filtered searches rely on (1.0 and later have them too).
     let (v,): (String,) = sqlx::query_as("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
         .fetch_one(&t.pool)
         .await
         .unwrap();
-    let minor: u32 = v.split('.').nth(1).unwrap().parse().unwrap();
-    assert!(v.starts_with("0.") && minor >= 8, "pgvector {v}");
+    let mut parts = v.split('.').map(|p| p.parse::<u32>().unwrap());
+    let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
+    assert!((major, minor) >= (0, 8), "pgvector {v}");
     t.teardown().await;
 }
 
