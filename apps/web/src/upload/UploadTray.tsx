@@ -1,5 +1,5 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { Check, ChevronDown, ChevronUp, CircleAlert } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, CircleAlert, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { api, type MyUsage } from "../api";
 import { blockText, limitsLine, meters, warningFor } from "../limitsText";
@@ -8,7 +8,7 @@ import { useUploads } from "./UploadProvider";
 import { orderItems, type UploadItem } from "./queue";
 import { useUploadStats } from "./useUploadStats";
 import { bytesLabel } from "../adminText";
-import { countsLine, finishLine, progressLine, rowLabel, stallNotice, tabTitle, uploadingTitle } from "../uploadText";
+import { cancelAllPrompt, cancelLabel, countsLine, finishLine, needsCancelConfirm, progressLine, retryCanceledLabel, rowLabel, stallNotice, tabTitle, uploadingTitle } from "../uploadText";
 
 const small = "h-8 rounded-full px-3 text-[0.8125rem] font-medium text-muted hover:bg-surface hover:text-fg";
 
@@ -16,7 +16,8 @@ const barClass =
   "block w-full appearance-none overflow-hidden rounded-full bg-surface [&::-moz-progress-bar]:bg-accent [&::-webkit-progress-bar]:bg-surface [&::-webkit-progress-value]:bg-accent [&::-webkit-progress-value]:transition-[width] [&::-webkit-progress-value]:duration-300";
 
 /** One file. Memoized: items are copy-on-write, so with ~2,000 rows only the ones whose progress changed render again. */
-const Row = memo(function Row({ item: i, onRetry }: { item: UploadItem; onRetry: (id: number) => void }) {
+const Row = memo(function Row({ item: i, onRetry, onCancel }: { item: UploadItem; onRetry: (id: number) => void; onCancel: (id: number) => void }) {
+  const cancelable = i.status === "queued" || i.status === "hashing" || i.status === "checking" || i.status === "ready" || i.status === "uploading";
   const running = i.status === "hashing" || i.status === "uploading";
   return (
     <li className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-4 py-2 text-[0.8125rem] last:border-b-0">
@@ -35,9 +36,21 @@ const Row = memo(function Row({ item: i, onRetry }: { item: UploadItem; onRetry:
         {i.status === "failed" && <CircleAlert className="size-3.5" aria-hidden="true" />}
         {rowLabel(i)}
       </span>
-      {i.status === "failed" && !i.block && (
+      {((i.status === "failed" && !i.block) || i.status === "canceled") && (
         <button type="button" className={small} onClick={() => onRetry(i.id)}>
           Retry
+        </button>
+      )}
+      {cancelable && (
+        // Icon-only and tight so a 320 px row keeps room for the name; the 32 px target is the same height as the other row buttons.
+        <button
+          type="button"
+          className="-mr-1.5 inline-flex size-8 shrink-0 items-center justify-center rounded-full text-muted hover:bg-surface hover:text-fg"
+          aria-label={cancelLabel(i.file.name)}
+          title="Cancel"
+          onClick={() => onCancel(i.id)}
+        >
+          <X className="size-4" aria-hidden="true" />
         </button>
       )}
       {running && <progress className={cn(barClass, "h-[3px]")} max={1} value={i.progress} aria-label={`${i.file.name} progress`} />}
@@ -80,17 +93,27 @@ function useUsage(active: boolean, hasItems: boolean): MyUsage | null {
 export function UploadTray() {
   const { items, summary, queue } = useUploads();
   const [open, setOpen] = useState(true);
+  const [confirming, setConfirming] = useState(false);
   const reduce = useReducedMotion();
   const usage = useUsage(summary.active, items.length > 0);
   const stats = useUploadStats(queue, summary.active);
   const ordered = useMemo(() => orderItems(items, summary.active), [items, summary.active]);
   useTabTitle(summary.active, summary.progress);
   const retryOne = useCallback((id: number) => queue.retry(id), [queue]);
+  const cancelOne = useCallback((id: number) => queue.cancel(id), [queue]);
+  useEffect(() => {
+    if (!summary.active) setConfirming(false); // a prompt left over from a batch that ended must not greet the next one
+  }, [summary.active]);
   if (items.length === 0) return null;
 
   // Files are being read but none is sending yet.
   const reading = !items.some((i) => i.status === "uploading") && items.some((i) => i.status === "hashing");
   const counts = countsLine(summary);
+  const remaining = summary.total - summary.finished;
+  const cancelAll = () => {
+    if (needsCancelConfirm(remaining)) setConfirming(true);
+    else queue.cancelAll();
+  };
   const stall = summary.active ? stallNotice(stats.offline, stats.idleMs) : null;
   const finish = summary.active ? null : finishLine(summary.bytesSent, summary.elapsedMs);
   const m = usage ? meters(usage) : null;
@@ -127,6 +150,11 @@ export function UploadTray() {
             {stall ? "Uploads appear to be stalled" : ""}
           </span>
         </div>
+        {summary.active && !confirming && (
+          <button type="button" className={small} onClick={cancelAll}>
+            Cancel all
+          </button>
+        )}
         <button type="button" className={small} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
           {open ? <ChevronDown className="inline size-4" aria-hidden="true" /> : <ChevronUp className="inline size-4" aria-hidden="true" />}
           <span className="sr-only">{open ? "Hide" : "Show"}</span>
@@ -145,12 +173,37 @@ export function UploadTray() {
           aria-label="Overall upload progress"
         />
       </div>
-      {(finish || (!summary.active && summary.retryable > 0)) && (
+      {summary.active && confirming && (
+        <div className="mx-4 mb-3 rounded-xl bg-surface p-3 text-sm" role="alert">
+          <strong>{cancelAllPrompt(remaining)}</strong>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="h-8 rounded-full bg-danger px-3 text-[0.8125rem] font-medium text-on-danger"
+              onClick={() => {
+                setConfirming(false);
+                queue.cancelAll();
+              }}
+            >
+              Cancel {remaining} uploads
+            </button>
+            <button type="button" className={small} onClick={() => setConfirming(false)}>
+              Keep uploading
+            </button>
+          </div>
+        </div>
+      )}
+      {(finish || (!summary.active && (summary.retryable > 0 || summary.canceled > 0))) && (
         <div className="mx-4 mb-3 flex flex-wrap items-center gap-2 text-[0.8125rem]">
           <span className="min-w-40 flex-1 text-muted tabular-nums">{finish}</span>
           {summary.retryable > 0 && !summary.active && (
             <button type="button" className="h-8 rounded-full bg-accent px-3 text-[0.8125rem] font-medium text-on-accent" onClick={() => queue.retryFailed()}>
               Retry {summary.retryable} failed
+            </button>
+          )}
+          {summary.canceled > 0 && !summary.active && (
+            <button type="button" className="h-8 rounded-full bg-surface px-3 text-[0.8125rem] font-medium text-fg" onClick={() => queue.retryCanceled()}>
+              {retryCanceledLabel(summary.canceled)}
             </button>
           )}
         </div>
@@ -186,7 +239,7 @@ export function UploadTray() {
             className="m-0 min-h-0 list-none overflow-y-auto border-t border-line p-0"
           >
             {ordered.map((i) => (
-              <Row key={i.id} item={i} onRetry={retryOne} />
+              <Row key={i.id} item={i} onRetry={retryOne} onCancel={cancelOne} />
             ))}
           </motion.ul>
         )}

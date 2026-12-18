@@ -331,6 +331,229 @@ describe("UploadQueue", () => {
   });
 });
 
+describe("UploadQueue cancel", () => {
+  /** A part PUT that waits until released and rejects like the real one when its signal aborts. */
+  const holdParts = () => {
+    const open: (() => void)[] = [];
+    const signals: AbortSignal[] = [];
+    const putPart = vi.fn(async (_url: string, _blob: Blob, o?: { signal?: AbortSignal }) => {
+      if (o?.signal) signals.push(o.signal);
+      await new Promise<void>((resolve, reject) => {
+        open.push(resolve);
+        o?.signal?.addEventListener("abort", () => reject(new ApiError(0, "Upload canceled.")));
+      });
+      return { etag: '"e"' };
+    });
+    return { putPart, open, signals, release: () => open.splice(0).forEach((r) => r()) };
+  };
+  const statuses = (q: UploadQueue) => q.getSnapshot().map((i) => i.status);
+
+  it("cancels a queued file: it never starts, and the others go on", async () => {
+    const checkUpload = vi.fn(onePart);
+    const { q } = setup({ checkUpload }, { fileConcurrency: 1, readConcurrency: 1, readAhead: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5), file("c.jpg", 5)]);
+    q.cancel(q.getSnapshot()[2]!.id);
+    await settle(q);
+    expect(statuses(q)).toEqual(["done", "done", "canceled"]);
+    expect(checkUpload).toHaveBeenCalledTimes(2);
+    expect(q.summary()).toMatchObject({ done: 2, canceled: 1, finished: 3, active: false });
+  });
+
+  it("cancels a file being read: the hash is aborted, the slot goes to the next file, and it is never checked", async () => {
+    const signals: AbortSignal[] = [];
+    let first = true;
+    const hash = vi.fn(async (_f: File, _p: (n: number) => void, signal?: AbortSignal) => {
+      if (!first) return sha;
+      first = false;
+      signals.push(signal!);
+      await new Promise<never>((_, reject) => signal!.addEventListener("abort", () => reject(new Error("Upload canceled."))));
+      return sha;
+    });
+    const checkUpload = vi.fn(onePart);
+    const { q } = setup({ checkUpload }, { hash, readConcurrency: 1, fileConcurrency: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)[0]).toBe("hashing"));
+    q.cancel(q.getSnapshot()[0]!.id);
+    expect(signals[0]!.aborted).toBe(true);
+    await settle(q);
+    expect(statuses(q)).toEqual(["canceled", "done"]);
+    expect(checkUpload).toHaveBeenCalledTimes(1); // only b
+    expect(q.getSnapshot()[0]?.error).toBeUndefined();
+  });
+
+  it("cancels a file being checked: the answer arriving later does not make it ready, and a quota refusal for it stops nothing", async () => {
+    const answers: { ok: (c: CheckResponse) => void; no: (e: unknown) => void }[] = [];
+    const checkUpload = vi.fn(() => new Promise<CheckResponse>((ok, no) => answers.push({ ok, no })));
+    const { api, q } = setup({ checkUpload }, { readConcurrency: 1, fileConcurrency: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)[0]).toBe("checking"));
+    q.cancel(q.getSnapshot()[0]!.id);
+    expect(statuses(q)[0]).toBe("canceled");
+    await vi.waitFor(() => expect(checkUpload).toHaveBeenCalledTimes(2)); // the slot was freed at once: b is being checked while a's answer is out
+    answers[0]!.no(new ApiError(429, "full", "quota_exceeded")); // late, for a file nobody wants any more
+    answers[1]!.ok(await onePart());
+    await settle(q);
+    expect(statuses(q)).toEqual(["canceled", "done"]);
+    expect(q.summary().blocked).toBeNull();
+    expect(api.putPart).toHaveBeenCalledTimes(1);
+  });
+
+  it("a late 'upload' answer for a canceled file leaves no plan behind and sends nothing", async () => {
+    let answer: (c: CheckResponse) => void = () => {};
+    const checkUpload = vi.fn(() => new Promise<CheckResponse>((r) => (answer = r)));
+    const { api, q } = setup({ checkUpload });
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)[0]).toBe("checking"));
+    q.cancel(q.getSnapshot()[0]!.id);
+    answer(await onePart());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(statuses(q)).toEqual(["canceled"]);
+    expect(api.putPart).not.toHaveBeenCalled();
+    expect(q.active).toBe(false);
+  });
+
+  it("cancels a ready file: its plan is dropped and the sending slot it was waiting for goes to the next", async () => {
+    const h = holdParts();
+    const { q } = setup({ checkUpload: onePart, putPart: h.putPart }, { fileConcurrency: 1, readConcurrency: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5), file("c.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["uploading", "ready", "ready"]));
+    q.cancel(q.getSnapshot()[1]!.id);
+    expect(statuses(q)).toEqual(["uploading", "canceled", "ready"]);
+    h.release();
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["done", "canceled", "uploading"]));
+    h.release();
+    await settle(q);
+    expect(h.putPart).toHaveBeenCalledTimes(2); // never b
+  });
+
+  it("cancels a file that is uploading: part PUTs are aborted without a retry, the next file starts", async () => {
+    const h = holdParts();
+    const delay = vi.fn(async () => {});
+    const { api, q } = setup({ putPart: h.putPart }, { fileConcurrency: 1, readConcurrency: 1, delay });
+    q.add([file("a.jpg", 25), file("b.jpg", 25)]);
+    await vi.waitFor(() => expect(h.putPart).toHaveBeenCalledTimes(3));
+    q.cancel(q.getSnapshot()[0]!.id);
+    expect(h.signals.every((s) => s.aborted)).toBe(true);
+    await vi.waitFor(() => expect(h.putPart.mock.calls.length).toBeGreaterThan(3)); // b is sending now
+    expect(h.putPart.mock.calls.slice(0, 3).map((c) => c[0]).sort()).toEqual(["/p/1", "/p/2", "/p/3"]); // a's parts: each once, no retry
+    expect(delay).not.toHaveBeenCalled();
+    expect(statuses(q)).toEqual(["canceled", "uploading"]);
+    expect(api.completeUpload).not.toHaveBeenCalled();
+    h.release();
+    await settle(q);
+    expect(statuses(q)).toEqual(["canceled", "done"]);
+  });
+
+  it("keeps the bytes a canceled file already sent in bytesSent and settles the rest so the bar completes", async () => {
+    const reports: ((n: number) => void)[] = [];
+    const putPart = vi.fn(async (_u: string, _b: Blob, o?: { onProgress?: (n: number) => void; signal?: AbortSignal }) => {
+      reports.push((n) => o?.onProgress?.(n));
+      await new Promise<void>((_, reject) => o?.signal?.addEventListener("abort", () => reject(new ApiError(0, "Upload canceled."))));
+      return { etag: '"e"' };
+    });
+    const { q } = setup({ putPart, checkUpload: onePart });
+    q.add([file("a.jpg", 10)]);
+    await vi.waitFor(() => expect(reports).toHaveLength(1));
+    reports[0]!(6);
+    expect(q.summary()).toMatchObject({ bytesSent: 6, bytesSettled: 6 });
+    q.cancel(q.getSnapshot()[0]!.id);
+    reports[0]!(8); // a progress event arriving after the abort is ignored
+    await new Promise((r) => setTimeout(r, 0));
+    const s = q.summary();
+    expect(s).toMatchObject({ canceled: 1, bytesSent: 6, bytesSettled: 10, bytesTotal: 10, progress: 1, active: false });
+    expect(statuses(q)).toEqual(["canceled"]);
+  });
+
+  it("does not cancel a file whose upload is being completed: it ends up added", async () => {
+    let finish: (v: { asset_id: string }) => void = () => {};
+    const completeUpload = vi.fn(() => new Promise<{ asset_id: string }>((r) => (finish = r)));
+    const { q } = setup({ completeUpload, checkUpload: onePart, putPart: vi.fn(async () => ({ etag: '"e"' })) });
+    const added = vi.fn();
+    q.onAssetAdded(added);
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(completeUpload).toHaveBeenCalled());
+    q.cancel(q.getSnapshot()[0]!.id);
+    q.cancelAll();
+    expect(statuses(q)).toEqual(["uploading"]);
+    finish({ asset_id: "A" });
+    await settle(q);
+    expect(statuses(q)).toEqual(["done"]);
+    expect(added).toHaveBeenCalledTimes(1);
+    expect(q.summary().canceled).toBe(0);
+  });
+
+  it("ignores a cancel for a finished or unknown file", async () => {
+    const { q } = setup({ checkUpload: onePart });
+    q.add([file("a.jpg", 5)]);
+    await settle(q);
+    const listener = vi.fn();
+    q.subscribe(listener);
+    q.cancel(q.getSnapshot()[0]!.id);
+    q.cancel(999);
+    expect(listener).not.toHaveBeenCalled();
+    expect(statuses(q)).toEqual(["done"]);
+  });
+
+  it("cancelAll() stops everything in flight and waiting, leaves finished files alone, and ends the batch", async () => {
+    const h = holdParts();
+    let n = 0;
+    const checkUpload = vi.fn(async (): Promise<CheckResponse> => (n++ === 0 ? { status: "exists", asset_id: "old" } : onePart()));
+    const { q } = setup({ checkUpload, putPart: h.putPart }, { fileConcurrency: 1, readConcurrency: 1, readAhead: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5), file("c.jpg", 5), file("d.jpg", 5)]);
+    await vi.waitFor(() => expect(statuses(q)).toEqual(["duplicate", "uploading", "ready", "queued"]));
+    q.cancelAll();
+    expect(statuses(q)).toEqual(["duplicate", "canceled", "canceled", "canceled"]);
+    expect(h.signals[0]!.aborted).toBe(true);
+    expect(q.active).toBe(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.putPart).toHaveBeenCalledTimes(1);
+    expect(q.summary()).toMatchObject({ duplicate: 1, canceled: 3, finished: 4, active: false });
+  });
+
+  it("retry() queues a canceled file again and it uploads; retryFailed() leaves canceled files, retryCanceled() queues them", async () => {
+    const { q } = setup({ checkUpload: onePart }, { fileConcurrency: 1, readConcurrency: 1, readAhead: 1 });
+    q.add([file("a.jpg", 5), file("b.jpg", 5), file("c.jpg", 5)]);
+    q.cancel(q.getSnapshot()[1]!.id);
+    q.cancel(q.getSnapshot()[2]!.id);
+    await settle(q);
+    expect(statuses(q)).toEqual(["done", "canceled", "canceled"]);
+    q.retryFailed();
+    expect(statuses(q)).toEqual(["done", "canceled", "canceled"]);
+    q.retry(q.getSnapshot()[1]!.id);
+    await settle(q);
+    expect(statuses(q)).toEqual(["done", "done", "canceled"]);
+    q.retryCanceled();
+    expect(statuses(q)[2]).not.toBe("canceled");
+    await settle(q);
+    expect(statuses(q)).toEqual(["done", "done", "done"]);
+  });
+
+  it("a canceled file that is retried while its old read is still out is not disturbed by the old read", async () => {
+    const answers: ((c: CheckResponse) => void)[] = [];
+    const checkUpload = vi.fn(() => new Promise<CheckResponse>((r) => answers.push(r)));
+    const { api, q } = setup({ checkUpload });
+    q.add([file("a.jpg", 5)]);
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    const id = q.getSnapshot()[0]!.id;
+    q.cancel(id);
+    q.retry(id);
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    answers[0]!(await onePart()); // the stale answer
+    answers[1]!(await onePart());
+    await settle(q);
+    expect(statuses(q)).toEqual(["done"]);
+    expect(api.putPart).toHaveBeenCalledTimes(1);
+  });
+
+  it("clearFinished() drops canceled files", async () => {
+    const { q } = setup({ checkUpload: onePart });
+    q.add([file("a.jpg", 5)]);
+    q.cancelAll();
+    q.clearFinished();
+    expect(q.getSnapshot()).toHaveLength(0);
+  });
+});
+
 describe("orderItems", () => {
   const items = (statuses: UploadStatus[]): UploadItem[] => statuses.map((status, id) => ({ id, file: file(`${id}.jpg`, 1), status, progress: 0 }));
   const ids = (l: UploadItem[]) => l.map((i) => i.id);
@@ -343,6 +566,12 @@ describe("orderItems", () => {
   it("puts failed files first once the batch is over, then the ones not started", () => {
     const l = items(["done", "stopped", "failed", "duplicate", "failed"]);
     expect(ids(orderItems(l, false))).toEqual([2, 4, 1, 0, 3]);
+  });
+
+  it("puts canceled files after failed and not started ones once the batch is over", () => {
+    const l = items(["done", "canceled", "stopped", "failed"]);
+    expect(ids(orderItems(l, false))).toEqual([3, 2, 1, 0]);
+    expect(ids(orderItems(items(["canceled", "queued"]), true))).toEqual([1, 0]);
   });
 
   it("does not change its input", () => {
@@ -363,5 +592,18 @@ describe("summarize bytes", () => {
     });
     const s = summarize([f(100, "done", 1, 100), f(200, "uploading", 0.5, 100), f(300, "hashing", 0.9), f(400, "duplicate", 1)]);
     expect(s).toMatchObject({ bytesTotal: 1000, bytesSettled: 600, bytesSent: 200, progress: 0.6 });
+  });
+
+  it("counts canceled files as finished and settled in full, keeping the bytes they sent; a batch of only canceled files is over", () => {
+    const f = (size: number, status: UploadStatus, progress: number, sent?: number): UploadItem => ({
+      id: size,
+      file: file("x.jpg", size),
+      status,
+      progress,
+      ...(sent === undefined ? {} : { sent }),
+    });
+    const s = summarize([f(100, "done", 1, 100), f(200, "canceled", 0.5, 100), f(300, "canceled", 0)]);
+    expect(s).toMatchObject({ canceled: 2, finished: 3, active: false, bytesTotal: 600, bytesSettled: 600, bytesSent: 200, progress: 1, retryable: 0 });
+    expect(summarize([f(100, "canceled", 0)])).toMatchObject({ active: false, done: 0, failed: 0 });
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countsLine, durationLabel, etaLabel, finishLine, processed, progressLine, rowLabel, speedLabel, stallNotice, tabTitle, uploadingTitle } from "./uploadText";
+import { CANCEL_ALL_CONFIRM_ABOVE, cancelAllPrompt, cancelLabel, countsLine, durationLabel, etaLabel, finishLine, processed, progressLine, needsCancelConfirm, retryCanceledLabel, rowLabel, speedLabel, stallNotice, tabTitle, uploadingTitle } from "./uploadText";
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
@@ -37,11 +37,13 @@ describe("uploadText", () => {
   });
 
   it("lists what is not obvious from the title, and the added count once the batch ends", () => {
-    const s = { active: true, done: 9, duplicate: 26, failed: 2, stopped: 3 };
+    const s = { active: true, done: 9, duplicate: 26, failed: 2, stopped: 3, canceled: 0 };
     expect(countsLine(s)).toBe("26 already in library · 2 failed · 3 not started");
     expect(countsLine({ ...s, active: false })).toBe("9 added · 26 already in library · 2 failed · 3 not started");
-    expect(countsLine({ active: true, done: 5, duplicate: 0, failed: 0, stopped: 0 })).toBe("");
-    expect(countsLine({ active: false, done: 0, duplicate: 3, failed: 0, stopped: 0 })).toBe("3 already in library");
+    expect(countsLine({ ...s, canceled: 3 })).toBe("26 already in library · 2 failed · 3 canceled · 3 not started");
+    expect(countsLine({ active: false, done: 4, duplicate: 0, failed: 0, stopped: 0, canceled: 3 })).toBe("4 added · 3 canceled");
+    expect(countsLine({ active: true, done: 5, duplicate: 0, failed: 0, stopped: 0, canceled: 0 })).toBe("");
+    expect(countsLine({ active: false, done: 0, duplicate: 3, failed: 0, stopped: 0, canceled: 0 })).toBe("3 already in library");
   });
 
   it("shows bytes, then speed and time left once known, or says files are being read", () => {
@@ -78,5 +80,15 @@ describe("uploadText", () => {
     expect(rowLabel({ status: "failed", progress: 0, error: undefined })).toBe("Failed: upload error");
     expect(rowLabel({ status: "queued", progress: 0, error: undefined })).toBe("Waiting");
     expect(rowLabel({ status: "done", progress: 1, error: undefined })).toBe("Added");
+    expect(rowLabel({ status: "canceled", progress: 0.3, error: undefined })).toBe("Canceled");
+  });
+
+  it("words the cancel controls, and asks before cancelling more than a handful", () => {
+    expect(cancelLabel("DSC_0001.JPG")).toBe("Cancel upload of DSC_0001.JPG");
+    expect(needsCancelConfirm(CANCEL_ALL_CONFIRM_ABOVE)).toBe(false);
+    expect(needsCancelConfirm(CANCEL_ALL_CONFIRM_ABOVE + 1)).toBe(true);
+    expect(needsCancelConfirm(1)).toBe(false);
+    expect(cancelAllPrompt(12)).toBe("Cancel the 12 uploads that have not finished? Files already added stay in your library.");
+    expect(retryCanceledLabel(3)).toBe("Retry 3 canceled");
   });
 });

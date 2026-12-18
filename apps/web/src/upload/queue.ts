@@ -7,8 +7,9 @@ import { contentTypeOf } from "./files";
 import type { UploadBlock } from "../limitsText";
 
 /** `stopped`: not started because the account's quota or daily cap refused an earlier file (see `UploadItem.block`). */
+/** `canceled`: the user cancelled it from the tray; finished, not in the library, and `retry` / `retryCanceled` queue it again. */
 /** `ready`: read and checked, the library does not have it, waiting for a sending slot. */
-export type UploadStatus = "queued" | "hashing" | "checking" | "ready" | "uploading" | "done" | "duplicate" | "failed" | "stopped";
+export type UploadStatus = "queued" | "hashing" | "checking" | "ready" | "uploading" | "done" | "duplicate" | "failed" | "stopped" | "canceled";
 
 export interface UploadItem {
   id: number;
@@ -28,7 +29,8 @@ export interface UploadItem {
 
 export interface QueueDeps {
   api: Pick<Api, "checkUpload" | "putPart" | "completeUpload">;
-  hash: (file: File, onProgress: (done: number) => void) => Promise<string>;
+  /** `signal` aborts the read (the hash worker is terminated). */
+  hash: (file: File, onProgress: (done: number) => void, signal?: AbortSignal) => Promise<string>;
   /** Backoff before retry `attempt` (1-based); tests pass 0. */
   delay?: (attempt: number) => Promise<void>;
   /** Files sending at once. */
@@ -46,7 +48,19 @@ export interface QueueDeps {
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const defaultDelay = (attempt: number) => wait(500 * 2 ** (attempt - 1));
 
-/** Server-side status codes that will not get better by retrying the same bytes. */
+const canceledError = () => new ApiError(0, "Upload canceled.");
+
+/** Settles with `p`, or rejects as soon as `signal` aborts: the slot is freed even while `p` (a request that cannot be aborted) is still out. */
+function until<T>(signal: AbortSignal, p: Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(canceledError());
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(canceledError());
+    signal.addEventListener("abort", abort, { once: true });
+    void p.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+/** Server-side status codes that will not get better by retrying the same bytes (callers check for an abort first: its status 0 would look retryable). */
 const retryable = (e: unknown) => !(e instanceof ApiError) || e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500;
 
 class Semaphore {
@@ -70,12 +84,14 @@ class Semaphore {
 
 export interface Summary {
   total: number;
-  finished: number; // done + duplicate + failed
+  finished: number; // done + duplicate + failed + stopped + canceled
   done: number;
   duplicate: number;
   failed: number;
   /** Files not started because a quota or daily cap refused an earlier one. */
   stopped: number;
+  /** Files the user cancelled from the tray. */
+  canceled: number;
   /** The quota or daily cap refusal that stopped the batch, if any. */
   blocked: UploadBlock | null;
   active: boolean;
@@ -99,6 +115,10 @@ export class UploadQueue {
   private sending = 0;
   /** What the server said about a file that is `ready`: which parts to send where. */
   private plans = new Map<number, UploadPlan>();
+  /** Aborts the read or the send of a file that is in flight. */
+  private runs = new Map<number, AbortController>();
+  /** Files whose upload is being completed: that call cannot be taken back, so a cancel leaves them alone and they end up added. */
+  private completing = new Set<number>();
   private listeners = new Set<() => void>();
   private doneListeners = new Set<(item: UploadItem) => void>();
   private snapshot: readonly UploadItem[] = [];
@@ -154,7 +174,7 @@ export class UploadQueue {
 
   retry(id: number) {
     const it = this.items.find((i) => i.id === id);
-    if (!it || (it.status !== "failed" && it.status !== "stopped")) return;
+    if (!it || (it.status !== "failed" && it.status !== "stopped" && it.status !== "canceled")) return;
     this.patch(it, { status: "queued", progress: 0, error: undefined, block: undefined });
     this.pump();
   }
@@ -170,6 +190,41 @@ export class UploadQueue {
     this.pump();
   }
 
+  /** Queue every canceled file again (a deliberate cancel is not a failure, so `retryFailed` leaves these alone). */
+  retryCanceled() {
+    this.items = this.items.map((i) => (i.status === "canceled" ? { ...i, status: "queued", progress: 0, error: undefined } : i));
+    this.emit();
+    this.pump();
+  }
+
+  /**
+   * Stop one file that is waiting, being read or checked, ready or sending. Work in flight is aborted (part PUTs, the hash worker) and the
+   * slot freed. A file whose upload is being completed is left alone: it is in the library by the time the call returns.
+   */
+  cancel(id: number) {
+    this.cancelMany((i) => i.id === id);
+  }
+
+  /** Stop every file that has not finished (except those being completed, see `cancel`). */
+  cancelAll() {
+    this.cancelMany(() => true);
+  }
+
+  private cancelMany(pick: (i: UploadItem) => boolean) {
+    let any = false;
+    this.items = this.items.map((i) => {
+      if (!pick(i) || !CANCELABLE.includes(i.status) || this.completing.has(i.id)) return i;
+      any = true;
+      this.plans.delete(i.id); // a ready file's upload session stays open on the server (there is no abort call); it expires on its own
+      this.runs.get(i.id)?.abort();
+      this.runs.delete(i.id);
+      return { ...i, status: "canceled", error: undefined };
+    });
+    if (!any) return;
+    this.emit();
+    this.pump();
+  }
+
   /** Queue every failed file again except the ones a quota or daily cap refused (`retryBlocked` owns those). */
   retryFailed() {
     this.items = this.items.map((i) =>
@@ -179,7 +234,7 @@ export class UploadQueue {
     this.pump();
   }
 
-  /** Drop finished entries (done, duplicate, failed, stopped) from the list. */
+  /** Drop finished entries (done, duplicate, failed, stopped, canceled) from the list. */
   clearFinished() {
     this.items = this.items.filter((i) => !FINISHED.includes(i.status));
     this.emit();
@@ -233,8 +288,12 @@ export class UploadQueue {
         continue;
       }
       this.sending++;
+      const run = new AbortController();
+      this.runs.set(next.id, run);
       this.patch(next, { status: "uploading", progress: 0 });
-      void this.send(next.id, plan).finally(() => {
+      void this.send(next.id, plan, run).finally(() => {
+        if (this.runs.get(next.id) === run) this.runs.delete(next.id);
+        this.completing.delete(next.id);
         this.sending--;
         this.pump();
       });
@@ -247,8 +306,10 @@ export class UploadQueue {
       const next = this.items.find((i) => i.status === "queued");
       if (!next) return;
       this.reading++;
+      const run = new AbortController();
+      this.runs.set(next.id, run);
       this.patch(next, { status: "hashing", progress: 0 });
-      void this.read(next.id).finally(() => {
+      void this.read(next.id, run).finally(() => {
         this.reading--;
         this.pump();
       });
@@ -274,15 +335,18 @@ export class UploadQueue {
   }
 
   /** Stage one: read the file (its sha256) and ask the server about it. It ends as a duplicate, as `ready` with a plan, or failed. */
-  private async read(id: number) {
+  private async read(id: number, run: AbortController) {
+    const { signal } = run;
     const file = this.current(id)!.file;
     const takeoutOf = this.current(id)!.takeout;
+    // A cancel patches the item at once; everything this read does afterwards must leave it canceled.
     try {
       if (file.size === 0) throw new Error("The file is empty.");
-      const sha256 = await this.deps.hash(file, (d) => this.set(id, { progress: d / file.size }));
+      const sha256 = await until(signal, this.deps.hash(file, (d) => signal.aborted || this.set(id, { progress: d / file.size }), signal));
+      if (signal.aborted) return;
       this.set(id, { status: "checking", progress: 1 });
-      const takeout = await takeoutOf?.();
-      const check = await this.deps.api.checkUpload({
+      const takeout = await until(signal, Promise.resolve(takeoutOf?.()));
+      const check = await until(signal, this.deps.api.checkUpload({
         sha256,
         size_bytes: file.size,
         filename: file.name,
@@ -290,7 +354,8 @@ export class UploadQueue {
         file_modified_at: new Date(file.lastModified).toISOString(),
         transport: "proxy",
         ...(takeout ? { takeout } : {}),
-      });
+      }));
+      if (signal.aborted) return; // canceled while the server was answering: never ready, never a duplicate row
       if (check.status === "exists") {
         this.set(id, { status: "duplicate", progress: 1, assetId: check.asset_id });
         return;
@@ -299,13 +364,18 @@ export class UploadQueue {
       this.plans.set(id, check);
       this.set(id, { status: "ready", progress: 0 });
     } catch (e) {
-      this.fail(id, e);
+      if (!signal.aborted) this.fail(id, e);
+    } finally {
+      if (this.runs.get(id) === run) this.runs.delete(id);
     }
   }
 
   /** Stage two: send the parts the server does not have and complete the upload. */
-  private async send(id: number, check: UploadPlan) {
-    const set = (p: Partial<UploadItem>) => this.set(id, p);
+  private async send(id: number, check: UploadPlan, run: AbortController) {
+    const { signal } = run;
+    const set = (p: Partial<UploadItem>) => {
+      if (!signal.aborted) this.set(id, p); // a late progress event must not bring a canceled file back
+    };
     const file = this.current(id)!.file;
     try {
       const have = new Map<number, number>(); // bytes sent per part, for the progress bar
@@ -322,14 +392,16 @@ export class UploadQueue {
       };
       report();
       const etags: DonePart[] = [...check.uploaded];
-      await Promise.all(
+      await until(signal, Promise.all(
         check.parts.map((p) =>
           this.parts.run(async () => {
             const start = (p.number - 1) * check.part_size;
             const blob = file.slice(start, start + partLen(p.number));
             for (let attempt = 1; ; attempt++) {
+              if (signal.aborted) throw canceledError();
               try {
                 const { etag } = await this.deps.api.putPart(p.url, blob, {
+                  signal,
                   onProgress: (loaded) => {
                     have.set(p.number, Math.min(loaded, blob.size));
                     report();
@@ -341,13 +413,15 @@ export class UploadQueue {
                 return;
               } catch (e) {
                 have.set(p.number, 0);
-                if (attempt >= this.maxAttempts || !retryable(e)) throw e;
+                if (signal.aborted || attempt >= this.maxAttempts || !retryable(e)) throw e;
                 await this.delay(attempt);
               }
             }
           }),
         ),
-      );
+      ));
+      if (signal.aborted) return;
+      this.completing.add(id); // from here a cancel is too late: the file ends up in the library
       const { asset_id } = await this.deps.api.completeUpload(
         check.upload_id,
         etags.sort((a, b) => a.number - b.number),
@@ -358,14 +432,15 @@ export class UploadQueue {
         this.doneListeners.forEach((l) => l(item));
       }
     } catch (e) {
-      this.fail(id, e);
+      if (!signal.aborted) this.fail(id, e);
     }
   }
 }
 
 type UploadPlan = Extract<CheckResponse, { status: "upload" }>;
 
-const FINISHED: UploadStatus[] = ["done", "duplicate", "failed", "stopped"];
+const FINISHED: UploadStatus[] = ["done", "duplicate", "failed", "stopped", "canceled"];
+const CANCELABLE: UploadStatus[] = ["queued", "hashing", "checking", "ready", "uploading"];
 
 /** A refusal by the account's storage quota or daily cap (not a single file that is too big: that fails alone). */
 function blockOf(e: unknown): UploadBlock | null {
@@ -375,7 +450,7 @@ function blockOf(e: unknown): UploadBlock | null {
 }
 
 export function summarize(items: readonly UploadItem[]): Summary {
-  let done = 0, duplicate = 0, failed = 0, stopped = 0, retryable = 0, bytes = 0, got = 0, sent = 0;
+  let done = 0, duplicate = 0, failed = 0, stopped = 0, canceled = 0, retryable = 0, bytes = 0, got = 0, sent = 0;
   let blocked: UploadBlock | null = null;
   for (const i of items) {
     if (i.status === "done") done++;
@@ -385,12 +460,13 @@ export function summarize(items: readonly UploadItem[]): Summary {
       if (!i.block) retryable++;
     }
     else if (i.status === "stopped") stopped++;
+    else if (i.status === "canceled") canceled++;
     if (i.block && (i.status === "failed" || i.status === "stopped")) blocked ??= i.block;
     bytes += i.file.size;
     got += i.file.size * (FINISHED.includes(i.status) ? 1 : i.status === "uploading" ? i.progress : 0);
     sent += i.sent ?? 0;
   }
-  const finished = done + duplicate + failed + stopped;
+  const finished = done + duplicate + failed + stopped + canceled;
   return {
     total: items.length,
     finished,
@@ -398,6 +474,7 @@ export function summarize(items: readonly UploadItem[]): Summary {
     duplicate,
     failed,
     stopped,
+    canceled,
     blocked,
     active: finished < items.length,
     progress: bytes ? got / bytes : 1,
@@ -418,7 +495,7 @@ export function orderItems(items: readonly UploadItem[], active: boolean): Uploa
   for (const i of items) {
     let g: number;
     if (active) g = i.status === "uploading" ? 0 : i.status === "hashing" || i.status === "checking" ? 1 : i.status === "ready" ? 2 : i.status === "queued" ? 3 : 4;
-    else g = i.status === "failed" ? 0 : i.status === "stopped" ? 1 : 4;
+    else g = i.status === "failed" ? 0 : i.status === "stopped" ? 1 : i.status === "canceled" ? 2 : 4;
     groups[g]!.push(i);
   }
   return groups.flat();
