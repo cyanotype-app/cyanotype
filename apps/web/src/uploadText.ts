@@ -131,3 +131,20 @@ export const skippedNote = "Matched by name, size and date, without reading the 
 
 /** "Retry 3 canceled". */
 export const retryCanceledLabel = (n: number): string => `Retry ${n} canceled`;
+
+/** Where a targeted batch is going: "Adding to Trip", "Adding to Trip and Garden", "Adding to 3 albums"; "Album: Trip" once it is over. */
+export function albumDestination(titles: readonly string[], active: boolean): string {
+  const names = titles.length <= 2 ? titles.map((t) => t || "Untitled").join(" and ") : `${titles.length} albums`;
+  return active ? `Adding to ${names}` : `Album: ${names}`;
+}
+
+/** The overlay while files are dragged over an album page. */
+export const dropToAlbumLabel = (title: string): string => `Drop photos or folders to add them to ${title}`;
+
+/** "3 photos could not be added to the album Trip." (or why: the album is gone). */
+export function albumProblemLine(p: { count: number; title: string; gone: boolean }): string {
+  const photos = `${p.count} ${p.count === 1 ? "photo" : "photos"}`;
+  return p.gone
+    ? `${photos} could not be added to the album ${p.title}: it no longer exists. They are in your library.`
+    : `${photos} could not be added to the album ${p.title}. They are in your library.`;
+}

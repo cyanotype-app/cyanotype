@@ -1,4 +1,4 @@
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence } from "motion/react";
 import {
   type LucideIcon,
   Archive,
@@ -52,7 +52,7 @@ import { Menu, MenuItem, MenuLabel, MenuSeparator } from "../ui/Menu";
 import { MenuRadioGroup, MenuRadioItem } from "../ui/MenuRadio";
 import { useDesktop } from "../ui/useMedia";
 import { PAGE, useTimeline } from "../useTimeline";
-import { filesFromDrop } from "../upload/files";
+import { DropOverlay, useFileDrop } from "../upload/FileDrop";
 import { useSlideshow } from "../slideshow/SlideshowHost";
 import { scopeSource } from "../slideshow/sources";
 
@@ -127,8 +127,6 @@ function LibraryView({
   const { setAnonymous } = useAuth();
   const [open, setOpen] = useState<number | null>(null); // global index of the photo in the lightbox
   const { queue } = useUploads();
-  const [dragging, setDragging] = useState(false);
-  const dragDepth = useRef(0);
   const picker = useUploadPicker();
   const slideshow = useSlideshow();
   // Rows that keep each photo's shape on a desktop, square crops on a phone.
@@ -271,30 +269,7 @@ function LibraryView({
     return () => clearInterval(t);
   }, [pendingKey, refreshItem]);
 
-  const isFileDrag = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
-  const dropProps = {
-    onDragEnter: (e: React.DragEvent) => {
-      if (!isFileDrag(e)) return;
-      e.preventDefault();
-      dragDepth.current++;
-      setDragging(true);
-    },
-    onDragOver: (e: React.DragEvent) => {
-      if (isFileDrag(e)) e.preventDefault();
-    },
-    onDragLeave: (e: React.DragEvent) => {
-      if (!isFileDrag(e)) return;
-      dragDepth.current = Math.max(0, dragDepth.current - 1);
-      if (dragDepth.current === 0) setDragging(false);
-    },
-    onDrop: (e: React.DragEvent) => {
-      if (!isFileDrag(e)) return;
-      e.preventDefault();
-      dragDepth.current = 0;
-      setDragging(false);
-      void filesFromDrop(e.dataTransfer).then(picker.add);
-    },
-  };
+  const { dragging, dropProps } = useFileDrop(picker.add);
 
   // Changing a stack's cover while the viewer is open must not move the photos under it: the timeline is read again on close.
   const [staleOnClose, setStaleOnClose] = useState(false);
@@ -1065,27 +1040,6 @@ function UploadOnPhones() {
     <div className="md:hidden">
       <UploadMenu compact />
     </div>
-  );
-}
-
-/** Shown while files are dragged over the page. */
-function DropOverlay() {
-  const reduce = useReducedMotion();
-  return (
-    <motion.div
-      className="pointer-events-none fixed inset-0 z-50 grid grid-cols-1 place-items-center bg-scrim backdrop-blur-sm"
-      aria-hidden="true"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: reduce ? 0 : 0.15 }}
-      data-drop-overlay=""
-    >
-      <div className="flex flex-col items-center gap-3 rounded-sheet border-2 border-dashed border-white/70 px-10 py-9 text-white">
-        <Upload className="size-8" />
-        <p className="text-lg font-medium">Drop photos or folders to upload</p>
-      </div>
-    </motion.div>
   );
 }
 

@@ -2,7 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, type CheckResponse, type KnownRequest } from "../api";
-import type { QueueDeps } from "./queue";
+import type { AlbumTarget, QueueDeps } from "./queue";
 import { UploadProvider, useUploads } from "./UploadProvider";
 import { UploadTray } from "./UploadTray";
 
@@ -11,10 +11,10 @@ const file = (name: string, size: number) => new File([new Uint8Array(size)], na
 const sha = "ef".repeat(32);
 const upload = (part_size: number): CheckResponse => ({ status: "upload", upload_id: "u", part_size, parts: [{ number: 1, url: "/p/1" }], uploaded: [] });
 
-function Adder({ files }: { files: File[] }) {
+function Adder({ files, album }: { files: File[]; album?: AlbumTarget }) {
   const { queue } = useUploads();
   return (
-    <button type="button" onClick={() => queue.add(files)}>
+    <button type="button" onClick={() => (album ? queue.add(files, undefined, album) : queue.add(files))}>
       add
     </button>
   );
@@ -308,5 +308,93 @@ describe("UploadTray skipped files", () => {
     await waitFor(() => expect(screen.getByText("2 added · 1 already in library")).toBeInTheDocument()); // B.CR3 differed (the fake says so) and was uploaded
     expect(screen.queryByRole("button", { name: /Verify/ })).not.toBeInTheDocument();
     expect(deps.api.checkUpload).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("UploadTray album target", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "usage").mockRejectedValue(new Error("no limits here"));
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const trip: AlbumTarget = { id: "album-trip", title: "Trip" };
+  const albumDeps = (addToAlbum: QueueDeps["addToAlbum"]): QueueDeps => ({
+    api: {
+      checkUpload: vi.fn(async (r) => ({ status: "exists", asset_id: `lib-${r.filename}` }) as const),
+      putPart: vi.fn(async () => ({ etag: '"e"' })),
+      completeUpload: vi.fn(async () => ({ asset_id: "a" })),
+    },
+    hash: async () => sha,
+    delay: async () => {},
+    addToAlbum,
+    albumFlushMs: 1,
+  });
+
+  it("names the destination of a targeted batch while it runs and after, and says nothing for an untargeted one", async () => {
+    const s = slowDeps();
+    render(
+      <UploadProvider deps={{ ...s.deps, addToAlbum: async () => ({}) }}>
+        <Adder files={[file("a.jpg", 5)]} album={trip} />
+        <UploadTray />
+      </UploadProvider>,
+    );
+    act(() => screen.getByRole("button", { name: "add" }).click());
+    expect(await screen.findByText("Adding to Trip")).toBeInTheDocument();
+    await waitFor(() => expect(s.deps.api.putPart).toHaveBeenCalled());
+    s.finish();
+    expect(await screen.findByText("Album: Trip")).toBeInTheDocument();
+  });
+
+  it("shows no destination for an untargeted batch", async () => {
+    const s = slowDeps();
+    render(
+      <UploadProvider deps={s.deps}>
+        <Adder files={[file("a.jpg", 5)]} />
+        <UploadTray />
+      </UploadProvider>,
+    );
+    act(() => screen.getByRole("button", { name: "add" }).click());
+    await screen.findByText("Uploading 0 of 1");
+    expect(screen.queryByText(/Adding to|Album:/)).not.toBeInTheDocument();
+    s.finish();
+  });
+
+  it("keeps a failed album add in the tray with a Retry, and the photos go in when it is clicked", async () => {
+    const add = vi.fn<NonNullable<QueueDeps["addToAlbum"]>>(async () => {
+      throw new ApiError(500, "Server error");
+    });
+    render(
+      <UploadProvider deps={albumDeps(add)}>
+        <Adder files={[file("a.jpg", 5), file("b.jpg", 5)]} album={trip} />
+        <UploadTray />
+      </UploadProvider>,
+    );
+    act(() => screen.getByRole("button", { name: "add" }).click());
+    expect(await screen.findByText(/2 photos could not be added to the album Trip/)).toBeInTheDocument();
+    add.mockReset();
+    add.mockResolvedValue({});
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(add).toHaveBeenCalledWith("album-trip", expect.any(Array)));
+    await waitFor(() => expect(screen.queryByText(/could not be added/)).not.toBeInTheDocument());
+  });
+
+  it("says once that a deleted album is gone, offers no Retry, and the notice outlives Clear until dismissed", async () => {
+    const add = vi.fn<NonNullable<QueueDeps["addToAlbum"]>>(async () => {
+      throw new ApiError(404, "Not found");
+    });
+    render(
+      <UploadProvider deps={albumDeps(add)}>
+        <Adder files={[file("a.jpg", 5)]} album={trip} />
+        <UploadTray />
+      </UploadProvider>,
+    );
+    act(() => screen.getByRole("button", { name: "add" }).click());
+    expect(await screen.findByText(/1 photo could not be added to the album Trip: it no longer exists/)).toBeInTheDocument();
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByText(/no longer exists/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("region", { name: "Uploads" })).not.toBeInTheDocument();
   });
 });

@@ -106,6 +106,14 @@ Albums are named, owner-scoped collections of photos. An album references photos
   (confirmation: the photos stay in the library). Under the cover: **Slideshow**, **Download** and **Select** (**Remove from
   album**, **Set as cover** with exactly one photo selected). **Add photos** is a sheet over the whole library with the same
   selection (Select all, Clear, Add N).
+- **Upload to an album** (regular albums only, not smart albums): the **Upload** button in an album page's header (and on an
+  empty album) opens the usual picker, **Photos and videos** or **A folder**, and files dropped on the album page go the
+  same way (the overlay names the album). Every file of that batch that ends up in the library is also added to the album:
+  new uploads, exact duplicates and files skipped by the name / size / date check (a file already in the library is added,
+  not uploaded again). Failed, canceled and not-started files are not. The adds are sent in groups to
+  `POST /assets/albums/{id}/assets` and retried a few times; if they still fail the tray says "N photos could not be added to
+  the album" with **Retry** (the photos are in the library either way). If the album was deleted meanwhile the tray says so
+  once. The tray shows "Adding to <album>" for such a batch, and the album page refreshes by itself as photos arrive.
 - **Add to album** in the library's selection bar and in the lightbox opens a sheet with a search field, **New album** first and
   the albums below it, the most recently updated first (creates the album with the photos). A toast says "Added N to <album>";
   photos already in the album are not counted. The lightbox lists the albums the current photo is in.
