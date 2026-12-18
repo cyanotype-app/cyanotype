@@ -1011,7 +1011,7 @@ vectors, 8 years of dates, 3 cameras, 40 places, GPS on half, JPEG/HEIC/RAW, 10 
 `search_performance_on_50k_photos` (ignored; `PERF_DATABASE_URL=... cargo test --release -p cyanotype-assets
 search_performance -- --ignored --nocapture`) times the whole request path of `GET /assets/search` (query vector in, the
 60 items with their thumbnail URLs out; the text model is not in this number, it adds ~10 ms) for 40 queries each, on
-`pgvector/pgvector:pg17` (pgvector 0.8.7) in a container limited to 768 MB with the production flags
+`pgvector/pgvector:0.8.7-pg17` in a container limited to 768 MB with the production flags
 (`shared_buffers=192MB`), after a `VACUUM ANALYZE`, on this 4-core host shared with other work. Query vectors are means of
 40 random photos (a point between photos, as a text query is; a photo's own vector is an easier case for latency and a
 noisy one for recall, because its topic-mates are near-ties).
