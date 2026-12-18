@@ -99,9 +99,13 @@ POST /assets/check     {sha256, size_bytes, filename, content_type}
   -> {status: "upload", upload_id, part_size, parts: [{number, url}], uploaded: [{number, etag}]}
      # `parts` still to PUT; `uploaded` = parts an interrupted earlier attempt already stored (resume)
      # optional request field: file_modified_at (RFC 3339), the timeline fallback when EXIF has no capture time
+POST /assets/check/known  {files: [{filename, size_bytes, file_modified_at}]}   # at most 200; the browser's pre-check (docs/import.md)
+  -> {files: [{known: true, asset_id} | {known: false}]}   # same order; known = exactly one live asset of yours has that name, size and time
 PUT  <each part url>   (raw bytes, straight to S3; keep the ETag headers)
 POST /assets/complete  {upload_id, parts: [{number, etag}]}
   -> {asset_id}        # row inserted, metadata + thumbnail jobs enqueued
+DELETE /assets/uploads/{upload_id}
+  -> 204 | 404         # give up an unfinished upload (frees its parts and reserved bytes); 404 = nothing to abort, treat as done
 GET  /assets?limit=&cursor=<opaque>
   -> {items: [...], next_cursor: <opaque>|null, next_before: <rfc3339>|null}
      # keyset pages in (sort_time DESC, id DESC) order: pass next_cursor as `cursor`; no gaps or repeats when
