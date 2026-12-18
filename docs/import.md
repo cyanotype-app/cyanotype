@@ -118,7 +118,7 @@ Every API key has a **scope**, and optionally an expiry (Settings > API keys, or
 
 | Scope | May do |
 |---|---|
-| `import` | Upload and see status: `/assets/check`, `/assets/check/known`, the upload parts, `/assets/complete`, `/assets/count`, `/assets/processing`, `/auth/me`. Cannot list, view, download, change or delete anything. |
+| `import` | Upload and see status: `/assets/check`, `/assets/check/known`, the upload parts, `/assets/complete`, `/assets/upload` (which can also file the photo in an album by title, nothing more), `/assets/count`, `/assets/processing`, `/auth/me`. Cannot list, view, download, change or delete anything. |
 | `read` | Everything a `GET` reaches (library, search, downloads). Cannot upload or change anything. |
 | `full` | Everything a session can do except what is session-only: managing keys, two-factor authentication, sessions and the whole admin portal (those refuse every key). |
 
@@ -208,6 +208,61 @@ Everything is imported as an immutable original with a vendor-specific MIME type
 PNG and WebP; HEIC and RAW decoding is landing in a separate change. Files the worker cannot decode are kept as
 originals and simply have no thumbnail yet. Once that support lands, queue the metadata and thumbnail jobs
 again for the existing assets; nothing needs to be re-uploaded.
+
+## One-request upload
+
+`POST /assets/upload` takes a whole photo in one request: no hash to compute, no parts, no `complete`. It is the endpoint for
+Apple Shortcuts and other simple HTTP clients (a script, a camera app's "send to URL" action) that can send a file as a request body
+and nothing cleverer. The CLI and the web app keep using the check, parts and complete flow, which resumes and handles big files.
+
+```sh
+curl -X POST --data-binary @IMG_0001.HEIC \
+  -H "Authorization: Bearer cyk_YOUR_KEY" -H "Content-Type: image/heic" \
+  "https://photos.example.com/assets/upload?filename=IMG_0001.HEIC&album=Summer%202026&modified_at=2026-06-01T10%3A20%3A30%2B02%3A00"
+```
+
+**The body** is the file's raw bytes (not a form: with `curl` use `--data-binary`, not `-F`). **The query string** holds the rest,
+percent-encoded (an album title may be any Unicode text, which a header cannot carry):
+
+| Parameter | |
+|---|---|
+| `filename` | Required. The stored name; its extension decides the object's key and how the photo is treated. Up to 1024 bytes. |
+| `album` | Optional. The photo is added to your ordinary (not smart) album with exactly this title, which is made if there is none (leading and trailing spaces are dropped; 1 to 200 characters; blank means no album). This applies whether the file was new, already in the library or back from the trash. Requests that name a new title at the same time make one album. |
+| `modified_at` | Optional, RFC 3339 (`2026-06-01T10:20:30Z`): the file's modified time, which the timeline uses when the photo has no capture time. Percent-encode a `+` as `%2B`. |
+
+`Content-Type` comes from the header (`application/octet-stream` when absent), as `content_type` does in `/assets/check`. Any file
+type the other upload path takes is accepted. The key may have the `import` scope (and `full`, or a login session); a `read` key is
+refused (`403 insufficient_scope`). An `import` key may use `album` here, and still cannot list, read, rename or delete albums.
+
+**Answers.** The server hashes the file as it arrives and then decides as `check` and `complete` do:
+
+- `201 {"status": "created", "asset_id": ...}`: a new photo, queued for processing like any upload (a copy that was in the trash
+  comes back the same way). It counts towards the quota and the daily cap.
+- `200 {"status": "exists", "asset_id": ...}`: the library already has this content (the name does not matter). Nothing is stored
+  or counted, and the album is still applied. Sending the same file twice, or at the same moment, makes one photo.
+- `400` for a missing or invalid `filename`, `album` or `modified_at`, an empty body, a body that stops before it is complete or whose
+  length disagrees with `Content-Length`; `408` when the body stalls for 30 seconds or takes over 20 minutes; `409` while the same
+  photo is being permanently deleted (try again in a minute); `413` and `429` for the account's limits with the same bodies as
+  `/assets/check` (`quota_exceeded`, `file_too_large`, `file_exceeds_daily_cap`, `daily_cap_exceeded`); `502` when the bucket fails;
+  `503` when the server is already receiving as many files as it can (try again shortly).
+- `413 upload_too_large`: the body is over **90 MB** (90,000,000 bytes). Cloudflare, in front of the server, refuses request bodies
+  over 100 MB, so this endpoint stays below that; use the web app or the CLI for bigger files (videos, large RAWs).
+
+When the request has a `Content-Length` (every normal client sends one) the limits are checked before the body is read, so a file
+that cannot be accepted is refused without being transferred. That check cannot know the content yet, so an account over a limit is
+refused there even for a file it already has; without a `Content-Length` the content decides first.
+
+**How it is done.** The stored name of an original contains its hash, which is only known after the last byte, so the body is written
+to a temporary file in the server's temp directory (at most 4 at once, each up to 90 MB; more wait up to 30 seconds) while it is hashed;
+memory use is a read buffer, whatever the size. Only a complete body reaches the bucket and the database: a request that stops midway,
+or is refused, leaves nothing behind but the temporary file, which is removed (and any left by a crash are removed at startup). The
+bucket upload then runs as a multipart upload with a pending `uploads` row, like the other flow, so it is cleaned up the same way if
+it fails, and it finishes even if the client hangs up after sending the whole body.
+
+**Albums and new photos.** A photo that is in the library already is added to the album at once (to the visible photo of a RAW + JPEG
+pair). A new photo's album is held, as a Google Takeout album folder is, and added by the worker after the photo has been processed,
+because processing may pair it with a RAW or JPEG and moves album membership onto the visible photo. It shows in the album within
+moments, not in the response.
 
 ## Browser upload (temporary proxy)
 

@@ -106,6 +106,8 @@ POST /assets/complete  {upload_id, parts: [{number, etag}]}
   -> {asset_id}        # row inserted, metadata + thumbnail jobs enqueued
 DELETE /assets/uploads/{upload_id}
   -> 204 | 404         # give up an unfinished upload (frees its parts and reserved bytes); 404 = nothing to abort, treat as done
+POST /assets/upload?filename=&album=&modified_at=   (raw file as the body, up to 90 MB; docs/import.md "One-request upload")
+  -> 201 {status: "created", asset_id} | 200 {status: "exists", asset_id}   # the whole upload in one call, for Apple Shortcuts and the like
 GET  /assets?limit=&cursor=<opaque>
   -> {items: [...], next_cursor: <opaque>|null, next_before: <rfc3339>|null}
      # keyset pages in (sort_time DESC, id DESC) order: pass next_cursor as `cursor`; no gaps or repeats when
