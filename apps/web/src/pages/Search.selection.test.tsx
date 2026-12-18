@@ -239,4 +239,97 @@ describe("Search selection actions", () => {
     await user.click(await screen.findByRole("menuitem", { name: /^Hide/ }));
     await waitFor(() => expect(hide).toHaveBeenCalledWith(["id-1"], true));
   });
+
+  describe("Delete and Backspace", () => {
+    const trashSpy = () => vi.spyOn(api, "trashAssets").mockResolvedValue({ count: 1, batch: "b1" });
+    const results = () => vi.spyOn(api, "search").mockResolvedValue(page([hit(1), hit(2), hit(3)]));
+
+    it("ask first, then trash the selection (Delete and Backspace alike)", async () => {
+      results();
+      const trash = trashSpy();
+      const user = userEvent.setup();
+      renderAt("/search?has_location=false");
+      await select(user);
+      await user.keyboard("{Delete}"); // nothing selected: nothing to ask
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Select photo-3.jpg" }));
+      await user.keyboard("{Delete}");
+      expect(screen.getByRole("alertdialog", { name: "Move 1 photo to trash?" })).toBeInTheDocument();
+      await user.keyboard("{Escape}"); // cancels the question, keeps the selection
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      expect(trash).not.toHaveBeenCalled();
+      await user.keyboard("{Backspace}");
+      await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Move to trash" }));
+      await waitFor(() => expect(trash).toHaveBeenCalledWith(["id-3"]));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Select photo-3.jpg" })).not.toBeInTheDocument());
+    });
+
+    it("do nothing while the search box has focus: Backspace edits the query", async () => {
+      results();
+      trashSpy();
+      const user = userEvent.setup();
+      renderAt("/search?has_location=false");
+      await select(user, "Select photo-1.jpg");
+      const box = screen.getByLabelText("Search photos");
+      await user.click(box);
+      await user.keyboard("cat{Backspace}{Delete}");
+      expect(box).toHaveValue("ca");
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      expect(screen.getByText("1 selected")).toBeInTheDocument();
+    });
+
+    it("do nothing while another input, textarea or editable element has focus", async () => {
+      results();
+      trashSpy();
+      const user = userEvent.setup();
+      renderAt("/search?has_location=false");
+      await select(user, "Select photo-1.jpg");
+      for (const tag of ["input", "textarea", "div"]) {
+        const el = document.body.appendChild(document.createElement(tag));
+        if (tag === "div") el.setAttribute("contenteditable", "true");
+        el.tabIndex = 0;
+        el.focus();
+        await user.keyboard("{Delete}{Backspace}");
+        expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+        el.remove();
+      }
+    });
+
+    it("do nothing while a menu is open", async () => {
+      results();
+      trashSpy();
+      const user = userEvent.setup();
+      renderAt("/search?has_location=false");
+      await select(user, "Select photo-1.jpg");
+      await user.click(within(screen.getByRole("toolbar", { name: "Selection" })).getByRole("button", { name: "More actions" }));
+      await screen.findAllByRole("menuitem");
+      await user.keyboard("{Delete}");
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+
+    it("leave the viewer's own Delete alone: it trashes its photo at once, with no page question", async () => {
+      results();
+      const trash = trashSpy();
+      const user = userEvent.setup();
+      renderAt("/search?has_location=false");
+      await user.click(await screen.findByRole("button", { name: "Open photo-1.jpg" }));
+      await screen.findByRole("button", { name: "More" });
+      await user.keyboard("{Delete}");
+      await waitFor(() => expect(trash).toHaveBeenCalledTimes(1));
+      expect(trash).toHaveBeenCalledWith(["id-1"]);
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+
+    it("do nothing while the question is already open: no second one stacks", async () => {
+      results();
+      const trash = trashSpy();
+      const user = userEvent.setup();
+      renderAt("/search?has_location=false");
+      await select(user, "Select photo-1.jpg");
+      await user.keyboard("{Delete}");
+      await user.keyboard("{Delete}{Backspace}");
+      expect(screen.getAllByRole("alertdialog")).toHaveLength(1);
+      expect(trash).not.toHaveBeenCalled();
+    });
+  });
 });

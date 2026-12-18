@@ -1,7 +1,13 @@
 //! Job queue integration tests. Need a real Postgres: set `DATABASE_URL` (the role must be
 //! able to CREATE DATABASE). Each test migrates a fresh throwaway database; without
 //! `DATABASE_URL` the tests return early.
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use cyanotype_core::{db, jobs};
 use sqlx::{Connection, Executor, PgConnection, PgPool};
@@ -200,9 +206,26 @@ async fn expect_wake(waker: &jobs::JobWaker, within: Duration) -> Duration {
 
 /// A listening waker that has finished connecting (it signals once on connect), with that signal consumed.
 async fn ready_waker(url: &str) -> jobs::JobWaker {
-    let waker = jobs::JobWaker::spawn(url);
-    expect_wake(&waker, Duration::from_secs(10)).await;
+    let (_, waker) = ready_hub(url, &[]).await;
     waker
+}
+
+/// A hub and a waker on it for `kinds` (all when empty), connected, with the connect signal consumed.
+async fn ready_hub(url: &str, kinds: &[&str]) -> (jobs::JobHub, jobs::JobWaker) {
+    let hub = jobs::JobHub::spawn(url);
+    let waker = hub.waker("test", kinds);
+    expect_wake(&waker, Duration::from_secs(10)).await;
+    (hub, waker)
+}
+
+/// How many sessions of this database are sitting in LISTEN.
+async fn listeners(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND query LIKE 'LISTEN%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -403,6 +426,226 @@ async fn the_listener_does_not_use_the_application_pool() {
 }
 
 #[tokio::test]
+async fn a_notification_wakes_only_the_loops_that_handle_its_kind() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let (hub, embed) = ready_hub(&t.url, &[jobs::KIND_EMBED]).await;
+    let foreground = hub.waker("foreground", KINDS);
+    let everything = hub.waker("everything", &[]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for w in [&foreground, &everything] {
+        let _ = tokio::time::timeout(Duration::from_millis(50), w.woken()).await; // the connect signal, if they saw it
+    }
+    let quiet = |w: &jobs::JobWaker| {
+        let w = w.clone();
+        async move {
+            tokio::time::timeout(Duration::from_millis(400), w.woken())
+                .await
+                .is_err()
+        }
+    };
+
+    jobs::enqueue(&t.pool, jobs::KIND_METADATA, asset, 1).await.unwrap();
+    expect_wake(&foreground, Duration::from_secs(2)).await;
+    expect_wake(&everything, Duration::from_secs(2)).await;
+    assert!(quiet(&embed).await, "a metadata job must not wake the embed loop");
+
+    jobs::enqueue(&t.pool, jobs::KIND_EMBED, asset, 1).await.unwrap();
+    expect_wake(&embed, Duration::from_secs(2)).await;
+    expect_wake(&everything, Duration::from_secs(2)).await;
+    assert!(
+        quiet(&foreground).await,
+        "an embed job must not wake the foreground loop"
+    );
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn every_loop_shares_one_listening_connection() {
+    let Some(t) = TestDb::new().await else { return };
+    let before = listeners(&t.pool).await;
+    let (hub, first) = ready_hub(&t.url, &[jobs::KIND_EMBED]).await;
+    let others: Vec<_> = (0..5).map(|_| hub.waker("loop", &[jobs::KIND_OCR])).collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(listeners(&t.pool).await, before + 1, "six wakers, one LISTEN session");
+    drop((first, others));
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn a_burst_of_enqueues_leaves_a_busy_loop_a_handful_of_wakeups() {
+    let Some(t) = TestDb::new().await else { return };
+    let (hub, waker) = ready_hub(&t.url, &[jobs::KIND_METADATA]).await;
+    let other = hub.waker("other", &[jobs::KIND_OCR]);
+    // A loop that takes 40 ms to work through what it finds, counting how often it is woken.
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let consumer = tokio::spawn({
+        let (wakes, stop) = (wakes.clone(), stop.clone());
+        async move {
+            while !stop.load(Ordering::Relaxed) {
+                if tokio::time::timeout(Duration::from_millis(100), waker.woken())
+                    .await
+                    .is_ok()
+                {
+                    wakes.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            }
+        }
+    });
+    // 400 separate transactions (an upload of 400 photos: each commit notifies), as fast as they go.
+    let mut assets = Vec::new();
+    for _ in 0..400 {
+        assets.push(make_asset(&t.pool).await);
+    }
+    let started = Instant::now();
+    for a in &assets {
+        jobs::enqueue(&t.pool, jobs::KIND_METADATA, *a, 1).await.unwrap();
+    }
+    let burst = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    consumer.await.unwrap();
+    let n = wakes.load(Ordering::Relaxed);
+    // At most one wake-up per 40 ms of work, plus the one that started it: far below one per commit.
+    let ceiling = (burst.as_millis() / 40) as usize + 3;
+    assert!(
+        n >= 1 && n <= ceiling,
+        "{n} wake-ups for 400 commits over {burst:?} (ceiling {ceiling})"
+    );
+    assert!(n < 100, "{n}");
+    // The OCR loop heard none of it (no thundering herd across loops).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), other.woken())
+            .await
+            .is_err()
+    );
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn wait_for_work_says_why_it_returned() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let (_hub, waker) = ready_hub(&t.url, KINDS).await;
+    // Nothing queued, no notification: the fallback.
+    assert_eq!(
+        jobs::wait_for_work(&t.pool, &waker, KINDS, Duration::from_millis(300)).await,
+        jobs::Wake::Poll
+    );
+    // A delayed job due before the fallback: the retry timer.
+    jobs::enqueue(&t.pool, jobs::KIND_METADATA, asset, 1).await.unwrap();
+    sqlx::query("UPDATE jobs SET run_after = now() + interval '600 milliseconds'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(50), waker.woken()).await; // the notifications of the two statements above
+    assert_eq!(
+        jobs::wait_for_work(&t.pool, &waker, KINDS, Duration::from_secs(30)).await,
+        jobs::Wake::Due
+    );
+    // A notification: the wake-up.
+    let waiter = tokio::spawn({
+        let (pool, waker) = (t.pool.clone(), waker.clone());
+        async move { jobs::wait_for_work(&pool, &waker, &[jobs::KIND_THUMBNAIL], Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    jobs::enqueue(&t.pool, jobs::KIND_THUMBNAIL, asset, 1).await.unwrap();
+    assert_eq!(waiter.await.unwrap(), jobs::Wake::Notify);
+    t.teardown().await;
+}
+
+/// The worker's loop in miniature: claim, and when there is nothing, wait for work.
+async fn mini_worker(
+    pool: PgPool,
+    waker: jobs::JobWaker,
+    poll: Duration,
+    got: tokio::sync::mpsc::UnboundedSender<(i64, Instant)>,
+) {
+    loop {
+        match jobs::claim(&pool, jobs::KIND_METADATA).await.unwrap() {
+            Some(job) => {
+                let _ = got.send((job.id, Instant::now()));
+                jobs::complete(&pool, job.id).await.unwrap();
+            }
+            None => {
+                jobs::wait_for_work(&pool, &waker, &[jobs::KIND_METADATA], poll).await;
+            }
+        }
+    }
+}
+
+/// Enqueue `n` jobs at spaced, uneven moments while the mini worker idles; the time from each commit to its claim.
+async fn enqueue_to_start(t: &TestDb, waker: jobs::JobWaker, poll: Duration, n: usize) -> Vec<Duration> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = tokio::spawn(mini_worker(t.pool.clone(), waker, poll, tx));
+    tokio::time::sleep(Duration::from_millis(300)).await; // idle
+    let mut out = Vec::new();
+    for i in 0..n {
+        let asset = make_asset(&t.pool).await;
+        tokio::time::sleep(Duration::from_millis(37 * (1 + (i as u64 * 7) % 11))).await;
+        let committed = Instant::now();
+        jobs::enqueue(&t.pool, jobs::KIND_METADATA, asset, 1).await.unwrap();
+        let (_, started) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the job was never started")
+            .unwrap();
+        out.push(started.duration_since(committed));
+    }
+    worker.abort();
+    out
+}
+
+#[tokio::test]
+async fn an_idle_worker_starts_a_new_job_far_inside_its_poll_interval() {
+    let Some(t) = TestDb::new().await else { return };
+    let (_hub, waker) = ready_hub(&t.url, &[jobs::KIND_METADATA]).await;
+    // A 30 s poll (the production fallback): only a notification can explain a start within the generous bound.
+    let waits = enqueue_to_start(&t, waker, Duration::from_secs(30), 8).await;
+    let worst = waits.iter().max().unwrap();
+    assert!(*worst < Duration::from_secs(3), "slowest start {worst:?} of {waits:?}");
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn polling_alone_still_finds_new_jobs_within_its_interval() {
+    let Some(t) = TestDb::new().await else { return };
+    // No listener (inert waker): the safety net on a 1 s poll.
+    let waits = enqueue_to_start(&t, jobs::JobWaker::inert(), Duration::from_secs(1), 4).await;
+    let worst = waits.iter().max().unwrap();
+    assert!(*worst < Duration::from_secs(4), "slowest start {worst:?} of {waits:?}");
+    t.teardown().await;
+}
+
+/// `cargo test -p cyanotype-core --test jobs enqueue_to_start_latency -- --ignored --nocapture`: the numbers in docs/observability.md.
+#[tokio::test]
+#[ignore]
+async fn enqueue_to_start_latency() {
+    let Some(t) = TestDb::new().await else { return };
+    let report = |name: &str, mut v: Vec<Duration>| {
+        v.sort();
+        let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+        let pct = |p: f64| ms(&v[((v.len() as f64 - 1.0) * p).round() as usize]);
+        println!(
+            "{name:<28} n={:<3} min {:>7.1} ms  p50 {:>7.1} ms  p95 {:>7.1} ms  max {:>7.1} ms",
+            v.len(),
+            ms(&v[0]),
+            pct(0.5),
+            pct(0.95),
+            ms(v.last().unwrap())
+        );
+    };
+    let polled = enqueue_to_start(&t, jobs::JobWaker::inert(), Duration::from_secs(2), 40).await;
+    report("polling only (2 s interval)", polled);
+    let (_hub, waker) = ready_hub(&t.url, &[jobs::KIND_METADATA]).await;
+    let notified = enqueue_to_start(&t, waker, Duration::from_secs(30), 40).await;
+    report("LISTEN/NOTIFY (30 s poll)", notified);
+    t.teardown().await;
+}
+
+#[tokio::test]
 async fn queue_stats_counts_per_kind_and_ignores_delayed_jobs_for_age() {
     let Some(t) = TestDb::new().await else { return };
     let (a, b, c) = (
@@ -543,4 +786,183 @@ async fn migration_0010_requeues_only_memory_refusals() {
     sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
     assert_eq!(state().await, after);
     db.teardown().await;
+}
+
+/// Insert a group `(first_version, n, priority, age_secs, stale)` of jobs of `kind` for one photo (versions ascending), directly, so state, age and priority can be chosen.
+/// `age_secs` is how long ago `run_after` was; `stale` makes it a running job whose worker died an hour ago (attempts 1).
+async fn seed(pool: &PgPool, asset: Uuid, kind: &str, group: (i32, i32, i16, i64, bool)) {
+    let (first_version, n, priority, age_secs, stale) = group;
+    sqlx::query(
+        "INSERT INTO jobs (kind, asset_id, version, priority, run_after, state, attempts, locked_at)
+         SELECT $1, $2, v, $4, now() - make_interval(secs => $5::float8),
+                CASE WHEN $6 THEN 'running' ELSE 'queued' END, CASE WHEN $6 THEN 1 ELSE 0 END,
+                CASE WHEN $6 THEN now() - interval '1 hour' END
+         FROM generate_series($3::int, $3::int + $7::int - 1) v",
+    )
+    .bind(kind)
+    .bind(asset)
+    .bind(first_version)
+    .bind(priority)
+    .bind(age_secs as f64)
+    .bind(stale)
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn claim_order_is_priority_then_due_then_id_with_stale_jobs_merged_in() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let k = jobs::KIND_EMBED;
+    // Each group is (first version, count, priority, age in seconds, stale). Ids ascend in insertion order, so the groups are
+    // inserted in an order unrelated to the claim order: a regression in any of the three sort keys changes the sequence.
+    seed(&t.pool, asset, k, (100, 3, 10, 500, false)).await; // backfill, old
+    seed(&t.pool, asset, k, (200, 3, 0, 50, false)).await; // normal, newer
+    seed(&t.pool, asset, k, (300, 3, 0, 900, false)).await; // normal, older: before the group above despite the later ids
+    seed(&t.pool, asset, k, (400, 2, 10, 5000, true)).await; // dead worker, backfill, oldest of its priority: first among backfills
+    seed(&t.pool, asset, k, (500, 1, 0, 700, true)).await; // dead worker, normal, between the two normal groups
+    seed(&t.pool, asset, k, (600, 2, 0, -3600, false)).await; // not due yet
+    seed(&t.pool, asset, k, (700, 1, 0, 1000, false)).await; // exhausted attempts: never claimed
+    sqlx::query("UPDATE jobs SET attempts = $1 WHERE version = 700")
+        .bind(jobs::MAX_ATTEMPTS)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    seed(&t.pool, asset, jobs::KIND_OCR, (1, 2, 0, 9999, false)).await; // another kind
+
+    // The sequence the old single-OR query produced: the same ORDER BY over everything claimable.
+    let expected: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE kind = $1 AND attempts < $2 AND run_after <= now() AND version <> 700
+         ORDER BY priority, run_after, id",
+    )
+    .bind(k)
+    .bind(jobs::MAX_ATTEMPTS)
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(expected.len(), 12);
+    let mut got = Vec::new();
+    while let Some(j) = jobs::claim(&t.pool, k).await.unwrap() {
+        got.push(j.id);
+    }
+    assert_eq!(got, expected);
+    // The stale ones went through the same attempt accounting as any claim: 1 -> 2.
+    let attempts: Vec<i32> =
+        sqlx::query_scalar("SELECT attempts FROM jobs WHERE kind = $1 AND version IN (400, 401, 500) ORDER BY version")
+            .bind(k)
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, [2, 2, 2]);
+    // Nothing else of the kind is left, and the other kind was not touched.
+    assert!(jobs::claim(&t.pool, k).await.unwrap().is_none());
+    let ocr: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = $1 AND state = 'queued'")
+        .bind(jobs::KIND_OCR)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(ocr, 2);
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn claim_batch_takes_the_best_limit_across_queued_and_stale_and_respects_the_limit() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let k = jobs::KIND_EMBED;
+    seed(&t.pool, asset, k, (100, 10, 10, 100, false)).await; // queued backfill
+    seed(&t.pool, asset, k, (200, 4, 10, 9000, true)).await; // stale backfill, older than every queued one
+    seed(&t.pool, asset, k, (300, 2, 0, 10, false)).await; // queued normal
+
+    // Limit 5: the 2 normal jobs first, then the 3 oldest backfills, which are stale ones.
+    let batch = jobs::claim_batch(&t.pool, k, 5).await.unwrap();
+    assert_eq!(batch.len(), 5);
+    let versions: Vec<i32> = batch.iter().map(|j| j.version).collect();
+    assert_eq!(versions.iter().filter(|v| (300..302).contains(*v)).count(), 2);
+    assert_eq!(versions.iter().filter(|v| (200..204).contains(*v)).count(), 3);
+    assert!(
+        batch
+            .iter()
+            .filter(|j| j.version >= 200 && j.version < 204)
+            .all(|j| j.attempts == 2)
+    );
+    // The surplus rows the stale branch looked at were locked only inside the statement: the next claim sees them.
+    let batch = jobs::claim_batch(&t.pool, k, 100).await.unwrap();
+    assert_eq!(batch.len(), 1 + 10);
+    assert!(jobs::claim_batch(&t.pool, k, 100).await.unwrap().is_empty());
+    assert!(jobs::claim_batch(&t.pool, k, 0).await.unwrap().is_empty());
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn a_stale_job_is_not_starved_by_a_large_queued_backlog_of_its_priority() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let k = jobs::KIND_EMBED;
+    seed(&t.pool, asset, k, (1000, 500, 10, 60, false)).await;
+    seed(&t.pool, asset, k, (1, 1, 10, 7200, true)).await;
+    // Fresh lock: not reclaimable yet (the 10 minute bound), so the queued backlog is served.
+    sqlx::query("UPDATE jobs SET locked_at = now() - interval '9 minutes' WHERE version = 1")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs::claim(&t.pool, k).await.unwrap().unwrap().version, 1000);
+    // Past it, the very next claim takes it ahead of the 499 queued jobs (it is older), counted as its second attempt.
+    sqlx::query("UPDATE jobs SET locked_at = now() - interval '11 minutes' WHERE version = 1")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let j = jobs::claim(&t.pool, k).await.unwrap().unwrap();
+    assert_eq!((j.version, j.attempts), (1, 2));
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn concurrent_claimers_never_get_the_same_job() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let k = jobs::KIND_EMBED;
+    seed(&t.pool, asset, k, (1, 400, 10, 100, false)).await;
+    seed(&t.pool, asset, k, (1000, 20, 0, 100, false)).await;
+    seed(&t.pool, asset, k, (2000, 20, 10, 9000, true)).await;
+    let mut tasks = Vec::new();
+    for w in 0..8 {
+        let pool = t.pool.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut ids = Vec::new();
+            loop {
+                let b = jobs::claim_batch(&pool, k, 3 + w % 4).await.unwrap();
+                if b.is_empty() {
+                    break;
+                }
+                ids.extend(b.into_iter().map(|j| j.id));
+            }
+            ids
+        }));
+    }
+    let mut all = Vec::new();
+    for task in tasks {
+        all.extend(task.await.unwrap());
+    }
+    let total = all.len();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), total, "a job was claimed twice");
+    assert_eq!(total, 440, "every job claimed exactly once");
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn claim_respects_run_after() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let k = jobs::KIND_EMBED;
+    seed(&t.pool, asset, k, (1, 3, 0, -3600, false)).await; // due in an hour
+    seed(&t.pool, asset, k, (10, 1, 0, 1, false)).await;
+    seed(&t.pool, asset, k, (20, 1, 0, -3600, true)).await; // stale lock but not due: also held back, as before
+    let got = jobs::claim_batch(&t.pool, k, 10).await.unwrap();
+    assert_eq!(got.iter().map(|j| j.version).collect::<Vec<_>>(), [10]);
+    t.teardown().await;
 }
