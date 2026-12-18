@@ -1,7 +1,13 @@
 //! Job queue integration tests. Need a real Postgres: set `DATABASE_URL` (the role must be
 //! able to CREATE DATABASE). Each test migrates a fresh throwaway database; without
 //! `DATABASE_URL` the tests return early.
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use cyanotype_core::{db, jobs};
 use sqlx::{Connection, Executor, PgConnection, PgPool};
@@ -200,9 +206,26 @@ async fn expect_wake(waker: &jobs::JobWaker, within: Duration) -> Duration {
 
 /// A listening waker that has finished connecting (it signals once on connect), with that signal consumed.
 async fn ready_waker(url: &str) -> jobs::JobWaker {
-    let waker = jobs::JobWaker::spawn(url);
-    expect_wake(&waker, Duration::from_secs(10)).await;
+    let (_, waker) = ready_hub(url, &[]).await;
     waker
+}
+
+/// A hub and a waker on it for `kinds` (all when empty), connected, with the connect signal consumed.
+async fn ready_hub(url: &str, kinds: &[&str]) -> (jobs::JobHub, jobs::JobWaker) {
+    let hub = jobs::JobHub::spawn(url);
+    let waker = hub.waker("test", kinds);
+    expect_wake(&waker, Duration::from_secs(10)).await;
+    (hub, waker)
+}
+
+/// How many sessions of this database are sitting in LISTEN.
+async fn listeners(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND query LIKE 'LISTEN%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -399,6 +422,226 @@ async fn the_listener_does_not_use_the_application_pool() {
         .unwrap();
     assert_eq!(after, before + 1);
     assert!(t.pool.size() <= 10);
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn a_notification_wakes_only_the_loops_that_handle_its_kind() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let (hub, embed) = ready_hub(&t.url, &[jobs::KIND_EMBED]).await;
+    let foreground = hub.waker("foreground", KINDS);
+    let everything = hub.waker("everything", &[]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for w in [&foreground, &everything] {
+        let _ = tokio::time::timeout(Duration::from_millis(50), w.woken()).await; // the connect signal, if they saw it
+    }
+    let quiet = |w: &jobs::JobWaker| {
+        let w = w.clone();
+        async move {
+            tokio::time::timeout(Duration::from_millis(400), w.woken())
+                .await
+                .is_err()
+        }
+    };
+
+    jobs::enqueue(&t.pool, jobs::KIND_METADATA, asset, 1).await.unwrap();
+    expect_wake(&foreground, Duration::from_secs(2)).await;
+    expect_wake(&everything, Duration::from_secs(2)).await;
+    assert!(quiet(&embed).await, "a metadata job must not wake the embed loop");
+
+    jobs::enqueue(&t.pool, jobs::KIND_EMBED, asset, 1).await.unwrap();
+    expect_wake(&embed, Duration::from_secs(2)).await;
+    expect_wake(&everything, Duration::from_secs(2)).await;
+    assert!(
+        quiet(&foreground).await,
+        "an embed job must not wake the foreground loop"
+    );
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn every_loop_shares_one_listening_connection() {
+    let Some(t) = TestDb::new().await else { return };
+    let before = listeners(&t.pool).await;
+    let (hub, first) = ready_hub(&t.url, &[jobs::KIND_EMBED]).await;
+    let others: Vec<_> = (0..5).map(|_| hub.waker("loop", &[jobs::KIND_OCR])).collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(listeners(&t.pool).await, before + 1, "six wakers, one LISTEN session");
+    drop((first, others));
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn a_burst_of_enqueues_leaves_a_busy_loop_a_handful_of_wakeups() {
+    let Some(t) = TestDb::new().await else { return };
+    let (hub, waker) = ready_hub(&t.url, &[jobs::KIND_METADATA]).await;
+    let other = hub.waker("other", &[jobs::KIND_OCR]);
+    // A loop that takes 40 ms to work through what it finds, counting how often it is woken.
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let consumer = tokio::spawn({
+        let (wakes, stop) = (wakes.clone(), stop.clone());
+        async move {
+            while !stop.load(Ordering::Relaxed) {
+                if tokio::time::timeout(Duration::from_millis(100), waker.woken())
+                    .await
+                    .is_ok()
+                {
+                    wakes.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            }
+        }
+    });
+    // 400 separate transactions (an upload of 400 photos: each commit notifies), as fast as they go.
+    let mut assets = Vec::new();
+    for _ in 0..400 {
+        assets.push(make_asset(&t.pool).await);
+    }
+    let started = Instant::now();
+    for a in &assets {
+        jobs::enqueue(&t.pool, jobs::KIND_METADATA, *a, 1).await.unwrap();
+    }
+    let burst = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    consumer.await.unwrap();
+    let n = wakes.load(Ordering::Relaxed);
+    // At most one wake-up per 40 ms of work, plus the one that started it: far below one per commit.
+    let ceiling = (burst.as_millis() / 40) as usize + 3;
+    assert!(
+        n >= 1 && n <= ceiling,
+        "{n} wake-ups for 400 commits over {burst:?} (ceiling {ceiling})"
+    );
+    assert!(n < 100, "{n}");
+    // The OCR loop heard none of it (no thundering herd across loops).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), other.woken())
+            .await
+            .is_err()
+    );
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn wait_for_work_says_why_it_returned() {
+    let Some(t) = TestDb::new().await else { return };
+    let asset = make_asset(&t.pool).await;
+    let (_hub, waker) = ready_hub(&t.url, KINDS).await;
+    // Nothing queued, no notification: the fallback.
+    assert_eq!(
+        jobs::wait_for_work(&t.pool, &waker, KINDS, Duration::from_millis(300)).await,
+        jobs::Wake::Poll
+    );
+    // A delayed job due before the fallback: the retry timer.
+    jobs::enqueue(&t.pool, jobs::KIND_METADATA, asset, 1).await.unwrap();
+    sqlx::query("UPDATE jobs SET run_after = now() + interval '600 milliseconds'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(50), waker.woken()).await; // the notifications of the two statements above
+    assert_eq!(
+        jobs::wait_for_work(&t.pool, &waker, KINDS, Duration::from_secs(30)).await,
+        jobs::Wake::Due
+    );
+    // A notification: the wake-up.
+    let waiter = tokio::spawn({
+        let (pool, waker) = (t.pool.clone(), waker.clone());
+        async move { jobs::wait_for_work(&pool, &waker, &[jobs::KIND_THUMBNAIL], Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    jobs::enqueue(&t.pool, jobs::KIND_THUMBNAIL, asset, 1).await.unwrap();
+    assert_eq!(waiter.await.unwrap(), jobs::Wake::Notify);
+    t.teardown().await;
+}
+
+/// The worker's loop in miniature: claim, and when there is nothing, wait for work.
+async fn mini_worker(
+    pool: PgPool,
+    waker: jobs::JobWaker,
+    poll: Duration,
+    got: tokio::sync::mpsc::UnboundedSender<(i64, Instant)>,
+) {
+    loop {
+        match jobs::claim(&pool, jobs::KIND_METADATA).await.unwrap() {
+            Some(job) => {
+                let _ = got.send((job.id, Instant::now()));
+                jobs::complete(&pool, job.id).await.unwrap();
+            }
+            None => {
+                jobs::wait_for_work(&pool, &waker, &[jobs::KIND_METADATA], poll).await;
+            }
+        }
+    }
+}
+
+/// Enqueue `n` jobs at spaced, uneven moments while the mini worker idles; the time from each commit to its claim.
+async fn enqueue_to_start(t: &TestDb, waker: jobs::JobWaker, poll: Duration, n: usize) -> Vec<Duration> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = tokio::spawn(mini_worker(t.pool.clone(), waker, poll, tx));
+    tokio::time::sleep(Duration::from_millis(300)).await; // idle
+    let mut out = Vec::new();
+    for i in 0..n {
+        let asset = make_asset(&t.pool).await;
+        tokio::time::sleep(Duration::from_millis(37 * (1 + (i as u64 * 7) % 11))).await;
+        let committed = Instant::now();
+        jobs::enqueue(&t.pool, jobs::KIND_METADATA, asset, 1).await.unwrap();
+        let (_, started) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the job was never started")
+            .unwrap();
+        out.push(started.duration_since(committed));
+    }
+    worker.abort();
+    out
+}
+
+#[tokio::test]
+async fn an_idle_worker_starts_a_new_job_far_inside_its_poll_interval() {
+    let Some(t) = TestDb::new().await else { return };
+    let (_hub, waker) = ready_hub(&t.url, &[jobs::KIND_METADATA]).await;
+    // A 30 s poll (the production fallback): only a notification can explain a start within the generous bound.
+    let waits = enqueue_to_start(&t, waker, Duration::from_secs(30), 8).await;
+    let worst = waits.iter().max().unwrap();
+    assert!(*worst < Duration::from_secs(3), "slowest start {worst:?} of {waits:?}");
+    t.teardown().await;
+}
+
+#[tokio::test]
+async fn polling_alone_still_finds_new_jobs_within_its_interval() {
+    let Some(t) = TestDb::new().await else { return };
+    // No listener (inert waker): the safety net on a 1 s poll.
+    let waits = enqueue_to_start(&t, jobs::JobWaker::inert(), Duration::from_secs(1), 4).await;
+    let worst = waits.iter().max().unwrap();
+    assert!(*worst < Duration::from_secs(4), "slowest start {worst:?} of {waits:?}");
+    t.teardown().await;
+}
+
+/// `cargo test -p cyanotype-core --test jobs enqueue_to_start_latency -- --ignored --nocapture`: the numbers in docs/observability.md.
+#[tokio::test]
+#[ignore]
+async fn enqueue_to_start_latency() {
+    let Some(t) = TestDb::new().await else { return };
+    let report = |name: &str, mut v: Vec<Duration>| {
+        v.sort();
+        let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+        let pct = |p: f64| ms(&v[((v.len() as f64 - 1.0) * p).round() as usize]);
+        println!(
+            "{name:<28} n={:<3} min {:>7.1} ms  p50 {:>7.1} ms  p95 {:>7.1} ms  max {:>7.1} ms",
+            v.len(),
+            ms(&v[0]),
+            pct(0.5),
+            pct(0.95),
+            ms(v.last().unwrap())
+        );
+    };
+    let polled = enqueue_to_start(&t, jobs::JobWaker::inert(), Duration::from_secs(2), 40).await;
+    report("polling only (2 s interval)", polled);
+    let (_hub, waker) = ready_hub(&t.url, &[jobs::KIND_METADATA]).await;
+    let notified = enqueue_to_start(&t, waker, Duration::from_secs(30), 40).await;
+    report("LISTEN/NOTIFY (30 s poll)", notified);
     t.teardown().await;
 }
 
