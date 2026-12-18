@@ -116,6 +116,7 @@ configuration in Datadog (distributions would need percentile aggregation enable
 | `cyanotype.faces.model_load_ms` | histogram (ms) | `model` | Time to load the face models (once per load). |
 | `cyanotype.people.run_ms` | histogram (ms) | | Wall time of one grouping of an owner's faces into people (`docs/faces.md`, "People"). |
 | `cyanotype.people.assigned` / `.created` | count | | Faces that joined a known person, and new unnamed people, per run. |
+| `cyanotype.people.repaired` | count | | Automatic assignments undone per run because the person had two faces in one photo (`docs/faces.md`, "People"). |
 | `cyanotype.people.ungrouped_faces` | gauge | | Faces the last run left without a person (too few alike, or not alike enough). |
 | `cyanotype.pets.model_loaded` | gauge | | 1 while the pet detector is in memory (unless `PETS_ENABLED=0`; loaded by the first `pets` job that needs it, dropped after five quiet minutes). Most photos never need it: see `pets.checked`. |
 | `cyanotype.pets.checked` | count | `verdict` (`pet`, `none`) | Photos the `pets` job read the search embedding of (`docs/pets.md`, "The check"): `pet` for a photo that holds a dog or a cat, which goes on to the detector, `none` for the rest, which are done there. |
