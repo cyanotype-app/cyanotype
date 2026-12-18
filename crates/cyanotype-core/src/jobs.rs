@@ -139,17 +139,30 @@ pub async fn claim(pool: &PgPool, kind: &str) -> Result<Option<Job>> {
 /// oldest. Same rules as [`claim`].
 pub async fn claim_batch(pool: &PgPool, kind: &str, limit: i64) -> Result<Vec<Job>> {
     reap_exhausted(pool, kind).await?;
-    // `waited` is read before the update: how long the job was runnable (queued and due) before this claim. A job reclaimed from
-    // a dead worker was never waiting, so it has none.
+    // Two index-friendly branches merged in the old order. An OR over state made the planner sort every runnable row of the kind
+    // (150 ms at 100k queued); the queued branch walks `jobs_claim_idx` and stops after `limit`, the stale branch reads the few
+    // running rows (`jobs_open_idx`). Each locks at most `limit` rows, the outer LIMIT picks the best `limit` of both, and the
+    // surplus locks last only for this statement. `waited` is read before the update: how long the job was runnable (queued
+    // and due) before this claim. A job reclaimed from a dead worker was never waiting, so it has none (NULL).
     let rows = sqlx::query_as::<_, ClaimRow>(
         "WITH picked AS (
-             SELECT id, priority,
-                    CASE WHEN state = 'queued' THEN extract(epoch FROM now() - run_after)::float8 END AS waited
-             FROM jobs
-             WHERE kind = $1 AND attempts < $3 AND run_after <= now()
-               AND (state = 'queued' OR (state = 'running' AND locked_at < now() - make_interval(secs => $2)))
+             SELECT id, priority, waited FROM (
+                 SELECT * FROM (SELECT id, priority, run_after, extract(epoch FROM now() - run_after)::float8 AS waited
+                                FROM jobs
+                                WHERE kind = $1 AND state = 'queued' AND attempts < $3 AND run_after <= now()
+                                ORDER BY priority, run_after, id
+                                FOR UPDATE SKIP LOCKED
+                                LIMIT $4) queued
+                 UNION ALL
+                 SELECT * FROM (SELECT id, priority, run_after, NULL::float8
+                                FROM jobs
+                                WHERE kind = $1 AND state = 'running' AND attempts < $3 AND run_after <= now()
+                                  AND locked_at < now() - make_interval(secs => $2)
+                                ORDER BY priority, run_after, id
+                                FOR UPDATE SKIP LOCKED
+                                LIMIT $4) stale
+             ) merged
              ORDER BY priority, run_after, id
-             FOR UPDATE SKIP LOCKED
              LIMIT $4)
          UPDATE jobs SET state = 'running', locked_at = now(), attempts = attempts + 1
          FROM picked WHERE jobs.id = picked.id

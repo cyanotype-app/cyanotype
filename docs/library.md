@@ -761,7 +761,7 @@ query ──> understand dates/places ──> assets service: tokenizers + ONNX 
   models' vectors stay** until every photo has one from the configured model, and then the worker deletes them
   ("Changing the search model" below). Search only reads vectors of the model it is using, so two vector spaces never mix.
 - **Job priority.** `jobs.priority` (smallint, default 0, lower first) orders the claim: `ORDER BY priority, run_after, id`
-  with the index `jobs_claim_idx (kind, priority, run_after, id) WHERE state = 'queued'`. Migration 0012 backfills one embed
+  with the index `jobs_claim_idx (kind, priority, run_after, id) WHERE state = 'queued'` (the claim reads queued and stale-running jobs as two branches merged in that order, so the index serves the queued one). Migration 0012 backfills one embed
   job per existing photo at priority 10 (`ON CONFLICT DO NOTHING`, so running it twice adds nothing). LISTEN/NOTIFY is
   unchanged.
 - **Text side (assets service).** `tokenizers` turns the query into the model's tokens (SigLIP 2: Gemma's, lower-cased,
