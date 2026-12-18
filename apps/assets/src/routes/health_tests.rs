@@ -416,6 +416,10 @@ async fn the_health_card_describes_face_recognition_read_only_without_secrets() 
     assert_eq!(s, StatusCode::OK, "{h}");
     assert_eq!(h["faces"]["enabled"], false);
     assert!(h["faces"]["progress"].is_null() && h["faces"]["worker"].is_null());
+    assert!(
+        h["faces"]["small_progress"].is_null(),
+        "the small-face pass has no progress while it is off"
+    );
     assert_eq!(h["faces"]["recognizer"]["setting"], "sface");
     // On: the active recognizer, the library's scan progress, and what the worker says about itself (a download that failed).
     let a1 = asset(&t.pool, alice, "one.jpg").await;
@@ -436,7 +440,7 @@ async fn the_health_card_describes_face_recognition_read_only_without_secrets() 
     sqlx::query("INSERT INTO server_state (key, value) VALUES ('worker:w1', $1)")
         .bind(json!({
             "version": "x", "rss_bytes": 1, "memory_limit_bytes": 1_342_177_280u64,
-            "faces": {"recognizer": "sface", "threads": 2, "weights_present": true,
+            "faces": {"recognizer": "sface", "threads": 2, "small_faces": true, "weights_present": true,
                       "last_download_error": "download failed: connection refused", "last_download_error_at": "2026-12-06T10:00:00Z"},
         }))
         .execute(&t.pool)
@@ -472,6 +476,17 @@ async fn the_health_card_describes_face_recognition_read_only_without_secrets() 
     };
     assert_eq!(setting("FACES_RECOGNIZER"), "sface");
     assert_eq!(setting("WORKER_FACES_THREADS"), 2);
+    // The small-face pass: the worker says it is on, so the card shows the setting and how far the pass has got (the one photo scanned has not been through it).
+    assert_eq!(setting("FACES_SMALL_FACES"), "1");
+    assert_eq!(f["worker"]["small_faces"], true);
+    assert_eq!(
+        (
+            f["small_progress"]["scanned"].as_i64(),
+            f["small_progress"]["total"].as_i64(),
+            f["small_progress"]["faces"].as_i64()
+        ),
+        (Some(0), Some(1), Some(0))
+    );
     // A member may not read it, and it is nothing but this one admin route.
     let (_, member) = session(&t.pool, "member@example.com", "member").await;
     assert_eq!(

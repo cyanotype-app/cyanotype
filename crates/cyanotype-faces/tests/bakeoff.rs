@@ -22,6 +22,9 @@
 //!     measured against the box the same detector found on the full-size photo, so what it says is "how much does shrinking the
 //!     face cost", and each found face is fingerprinted and compared with the full-size photo's fingerprint.
 //!  3. Speed per call and false detections on canvases without faces are in `examples/bench.rs`.
+//!  4. `small_faces` (docs/faces.md, "Small faces, opt in"): the same kind of canvases at the size of an original (6000 x 4000, 4000 x 3000, 8000 x 6000)
+//!     with faces of 8 to 32 px *in the 1440 px preview*, searched by the preview pass alone and then with the tiled pass over the working picture the worker
+//!     would decode (`--test bakeoff small_faces`; it needs the photos at up to 2400 px: the faces are bigger than 32 px in the original).
 //!
 //! A fourth test, `clustering`, calibrates People (docs/faces.md, "People"): the thresholds of `cyanotype_core::people_math`, read off
 //! the same photos (`--test bakeoff clustering`).
@@ -32,7 +35,10 @@ use std::{
     time::Instant,
 };
 
-use cyanotype_faces::{Detection, Detector, DetectorConfig, Recognizer, RecognizerSpec, align, cosine, iou};
+use cyanotype_faces::{
+    Detection, Detector, DetectorConfig, Engine, EngineConfig, Recognizer, RecognizerSpec, align, cosine, iou,
+    tiles::{self, Known, TileConfig},
+};
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
@@ -66,6 +72,11 @@ fn resize(rgb: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
 }
 
 fn load_photos(dir: &Path) -> Vec<Photo> {
+    load_photos_at(dir, PHOTO_LONG_EDGE)
+}
+
+/// The evaluation photos, none longer than `long_edge` px.
+fn load_photos_at(dir: &Path, long_edge: u32) -> Vec<Photo> {
     let mut out = Vec::new();
     for line in LIST.lines() {
         if line.is_empty() || line.starts_with('#') {
@@ -77,8 +88,8 @@ fn load_photos(dir: &Path) -> Vec<Photo> {
             .to_rgb8();
         let (w, h) = img.dimensions();
         let long = w.max(h);
-        let (rgb, w, h) = if long > PHOTO_LONG_EDGE {
-            let s = PHOTO_LONG_EDGE as f32 / long as f32;
+        let (rgb, w, h) = if long > long_edge {
+            let s = long_edge as f32 / long as f32;
             let (nw, nh) = (
                 ((w as f32 * s).round() as u32).max(1),
                 ((h as f32 * s).round() as u32).max(1),
@@ -196,10 +207,15 @@ const CANVAS_H: u32 = 1080;
 
 /// A canvas with up to six faces of shortest side `size` px, one in each cell of a 3 x 2 grid, at a random place in its cell.
 fn canvas(sources: &[Source], picks: &[usize], size: f32, seed: u64) -> (Vec<u8>, Vec<Pasted>) {
+    canvas_sized(sources, picks, size, CANVAS_W, CANVAS_H, seed)
+}
+
+/// [`canvas`] of `cw` x `ch` pixels.
+fn canvas_sized(sources: &[Source], picks: &[usize], size: f32, cw: u32, ch: u32, seed: u64) -> (Vec<u8>, Vec<Pasted>) {
     let mut rng = Lcg(seed);
-    let mut px = background(CANVAS_W, CANVAS_H, seed ^ 0x9e37);
+    let mut px = background(cw, ch, seed ^ 0x9e37);
     let mut pasted = Vec::new();
-    let (cell_w, cell_h) = (CANVAS_W / 3, CANVAS_H / 2);
+    let (cell_w, cell_h) = (cw / 3, ch / 2);
     for (cell, &si) in picks.iter().enumerate().take(6) {
         let s = &sources[si];
         let b = s.det.bbox;
@@ -227,7 +243,7 @@ fn canvas(sources: &[Source], picks: &[usize], size: f32, seed: u64) -> (Vec<u8>
         let (cx, cy) = ((cell as u32 % 3) * cell_w, (cell as u32 / 3) * cell_h);
         let px_x = cx + (rng.next() * (cell_w - pw) as f32) as u32;
         let px_y = cy + (rng.next() * (cell_h - ph) as f32) as u32;
-        blit(&mut px, CANVAS_W, &patch, pw, ph, px_x, px_y);
+        blit(&mut px, cw, &patch, pw, ph, px_x, px_y);
         pasted.push(Pasted {
             source: si,
             gt: [
@@ -896,4 +912,386 @@ fn clustering() {
         names.len(),
         per_person.values().filter(|s| s.len() > 1).count()
     );
+}
+
+// ---- Small faces, opt in: the tiled pass over the working picture -----------------------------------------------------------------
+
+/// The faces of one canvas after the preview pass alone ("A") and after the tiled pass too ("A+B"), against the ground truth.
+#[derive(Default, Clone)]
+struct SmallRow {
+    faces: usize,
+    /// Found at all / found and fingerprinted / fingerprinted within the same-person threshold of the full-size fingerprint, per recognizer.
+    found: [usize; 2],
+    fingerprinted: [usize; 2],
+    usable: [[usize; 3]; 2],
+    /// Boxes that match no pasted face.
+    extra: [usize; 2],
+    canvases: usize,
+    ms: [f64; 2],
+}
+
+/// The size the worker's working picture has for an original of this long edge (`apps/worker/src/faces_small.rs`: the largest reduction of 1, 1/2, 1/4, 1/8
+/// that has at most 4096 px on the long edge and 12.6 MP).
+fn working_edge(long: u32) -> u32 {
+    (0..4)
+        .map(|n| long.div_ceil(1 << n))
+        .find(|e| *e <= 4096)
+        .unwrap_or(4096)
+}
+
+fn frac(b: &[f32; 4], w: u32, h: u32) -> [f32; 4] {
+    [b[0] / w as f32, b[1] / h as f32, b[2] / w as f32, b[3] / h as f32]
+}
+
+/// The small-face pass measured on synthetic originals: recall of faces that are 8 to 32 px in the preview, with and without the tiled pass, fingerprint
+/// quality for each recognizer present, extra detections, time per photo. See the top of the file.
+#[test]
+#[ignore = "needs the models and the evaluation photos (see the top of this file)"]
+fn small_faces() {
+    let (Some(eval), models) = (
+        std::env::var_os("FACES_EVAL_DIR").map(PathBuf::from),
+        cyanotype_faces::model_dir(),
+    ) else {
+        eprintln!("FACES_EVAL_DIR is not set: skipped");
+        return;
+    };
+    if !cyanotype_faces::models_installed(&models) {
+        eprintln!("no models in {}: skipped", models.display());
+        return;
+    }
+    let threads = std::env::var("FACES_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let cfg = EngineConfig {
+        threads,
+        ..EngineConfig::default()
+    };
+    // (name, engine, the recognizer's same-person threshold)
+    let mut engines: Vec<(&str, Engine, f32)> = vec![(
+        "SFace",
+        Engine::load_with(
+            &models.join("yunet.onnx"),
+            &models.join("sface.onnx"),
+            RecognizerSpec::SFACE,
+            cfg,
+        )
+        .unwrap(),
+        cyanotype_core::faces::SFACE.thresholds.same_face,
+    )];
+    for (name, file, thr) in [
+        (
+            "MobileFaceNet",
+            "arcface_mbf_w600k.onnx",
+            cyanotype_core::faces::ARCFACE_MBF.thresholds.same_face,
+        ),
+        (
+            "ResNet-50",
+            "arcface_r50_w600k.onnx",
+            cyanotype_core::faces::ARCFACE_R50.thresholds.same_face,
+        ),
+    ] {
+        if models.join(file).exists() {
+            engines.push((
+                name,
+                Engine::load_with(
+                    &models.join("yunet.onnx"),
+                    &models.join(file),
+                    RecognizerSpec::ARCFACE,
+                    cfg,
+                )
+                .unwrap(),
+                thr,
+            ));
+        }
+    }
+    let tcfg = TileConfig::default();
+    let photos = load_photos_at(&eval, 2400);
+    println!(
+        "\n== 4. small faces: {} portraits (up to 2400 px), {threads} thread(s), tiles {} px with {} px overlap, new faces at score {}",
+        photos.len(),
+        tcfg.tile,
+        tcfg.overlap,
+        tcfg.new_face_score
+    );
+    // Sources: the face the detector finds at full size, sharp and confident, with its fingerprint under each recognizer.
+    struct Src<'a> {
+        photo: &'a Photo,
+        det: Detection,
+        emb: Vec<Vec<f32>>,
+    }
+    let mut sources: Vec<Src> = Vec::new();
+    for p in &photos {
+        let dets = engines[0].1.detector().detect(&p.rgb, p.w, p.h).unwrap();
+        if let Some(d) = main_face(&dets).filter(|d| d.score >= 0.9) {
+            let emb: Vec<Vec<f32>> = engines
+                .iter()
+                .map(|(_, e, _)| e.embed_face(&p.rgb, p.w, p.h, d).unwrap().unwrap())
+                .collect();
+            sources.push(Src { photo: p, det: *d, emb });
+        }
+    }
+    let plain: Vec<Source> = sources
+        .iter()
+        .map(|s| Source {
+            photo: s.photo,
+            det: s.det,
+            embedding: s.emb[0].clone(),
+        })
+        .collect();
+    println!("{} source faces", sources.len());
+    let sizes = [8.0f32, 10.0, 12.0, 16.0, 20.0, 24.0, 32.0];
+    let per_cell = std::env::var("FACES_SMALL_CANVASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6usize);
+    for (ow, oh) in [(6000u32, 4000u32), (4000, 3000), (8000, 6000)] {
+        let long = ow.max(oh);
+        let we = working_edge(long);
+        let (ww, wh) = (
+            (ow as f32 * we as f32 / long as f32).round() as u32,
+            (oh as f32 * we as f32 / long as f32).round() as u32,
+        );
+        let pe = 1440u32;
+        let (pw, ph) = (
+            (ow as f32 * pe as f32 / long as f32).round() as u32,
+            (oh as f32 * pe as f32 / long as f32).round() as u32,
+        );
+        let k = long as f32 / pe as f32;
+        println!(
+            "\n-- original {ow} x {oh} ({:.0} MP): preview {pw} x {ph}, working picture {ww} x {wh} ({:.1}x the preview), {} tiles",
+            (ow as f64 * oh as f64) / 1e6,
+            we as f32 / pe as f32,
+            tiles::grid(ww, wh, &tcfg).len()
+        );
+        println!(
+            "{:>7} {:>5} | {:>6} {:>6} | {:>6} {:>6} | usable A: {:>5} {:>5} {:>5} | usable A+B: {:>5} {:>5} {:>5} | {:>6} {:>6} | {:>6} {:>6}",
+            "face px",
+            "faces",
+            "det A",
+            "det AB",
+            "fp A",
+            "fp AB",
+            "sface",
+            "mbf",
+            "r50",
+            "sface",
+            "mbf",
+            "r50",
+            "xtra A",
+            "xtra B",
+            "ms A",
+            "ms B"
+        );
+        let mut total = SmallRow::default();
+        for &size in &sizes {
+            let on_canvas = size * k;
+            let usable: Vec<usize> = (0..plain.len())
+                .filter(|i| plain[*i].det.bbox[2].min(plain[*i].det.bbox[3]) >= on_canvas)
+                .collect();
+            let mut row = SmallRow::default();
+            for (c, chunk) in usable.chunks(6).take(per_cell).enumerate() {
+                let (px, pasted) = canvas_sized(
+                    &plain,
+                    chunk,
+                    on_canvas,
+                    ow,
+                    oh,
+                    7 + c as u64 + (size as u64) * 7919 + u64::from(ow),
+                );
+                row.canvases += 1;
+                // The preview, as the worker stores it.
+                let t = Instant::now();
+                let prev = resize(&px, ow, oh, pw, ph);
+                let stored = engines[0].1.analyse(&prev, pw, ph).unwrap();
+                row.ms[0] += t.elapsed().as_secs_f64() * 1000.0;
+                // The tiled pass over the working picture.
+                let t = Instant::now();
+                let work = if (ww, wh) == (ow, oh) {
+                    None
+                } else {
+                    Some(resize(&px, ow, oh, ww, wh))
+                };
+                let wpx: &[u8] = work.as_deref().unwrap_or(&px);
+                let dets = tiles::detect_tiled(engines[0].1.detector(), wpx, ww, wh, &tcfg).unwrap();
+                let known: Vec<Known> = stored
+                    .iter()
+                    .map(|f| Known {
+                        bbox: frac(&f.detection.bbox, pw, ph),
+                        fingerprinted: f.embedding.is_some(),
+                    })
+                    .collect();
+                let merge = tiles::plan_merge(&known, &dets, ww, wh, &tcfg);
+                row.ms[1] += t.elapsed().as_secs_f64() * 1000.0;
+                // The final faces: (box as fractions, where it is fingerprinted from: None, the preview or the working picture, detection).
+                #[derive(Clone)]
+                struct Fin {
+                    b: [f32; 4],
+                    from: Option<bool>, // Some(false) preview, Some(true) working picture
+                    det: Detection,
+                }
+                let mut fin: Vec<Fin> = stored
+                    .iter()
+                    .map(|f| Fin {
+                        b: frac(&f.detection.bbox, pw, ph),
+                        from: f.embedding.is_some().then_some(false),
+                        det: f.detection,
+                    })
+                    .collect();
+                let a_only = fin.clone();
+                for (i, d) in &merge.upgrades {
+                    fin[*i] = Fin {
+                        b: frac(&d.bbox, ww, wh),
+                        from: Some(true),
+                        det: *d,
+                    };
+                }
+                for d in &merge.added {
+                    fin.push(Fin {
+                        b: frac(&d.bbox, ww, wh),
+                        from: Some(true),
+                        det: *d,
+                    });
+                }
+                for (which, set) in [(0usize, &a_only), (1, &fin)] {
+                    let mut used = vec![false; set.len()];
+                    for p in &pasted {
+                        let gt = frac(&p.gt, ow, oh);
+                        if which == 0 {
+                            row.faces += 1;
+                        }
+                        let best = set
+                            .iter()
+                            .enumerate()
+                            .map(|(j, f)| (j, iou(&f.b, &gt)))
+                            .filter(|(_, v)| *v >= 0.3)
+                            .max_by(|a, b| a.1.total_cmp(&b.1));
+                        let Some((j, _)) = best else { continue };
+                        used[j] = true;
+                        row.found[which] += 1;
+                        let Some(from) = set[j].from else { continue };
+                        row.fingerprinted[which] += 1;
+                        let (img, iw, ih) = if from { (wpx, ww, wh) } else { (&prev[..], pw, ph) };
+                        for (r, (_, e, thr)) in engines.iter().enumerate().take(3) {
+                            let emb = e.embed_face(img, iw, ih, &set[j].det).unwrap();
+                            if emb.is_some_and(|v| cosine(&v, &sources[p.source].emb[r]) >= *thr) {
+                                row.usable[which][r] += 1;
+                            }
+                        }
+                    }
+                    row.extra[which] += used.iter().filter(|u| !**u).count();
+                }
+            }
+            let n = row.faces.max(1) as f64;
+            let pct = |v: usize| format!("{:.0}%", v as f64 * 100.0 / n);
+            let cv = row.canvases.max(1) as f64;
+            let engine_pct = |which: usize, r: usize| {
+                if engines.len() > r {
+                    pct(row.usable[which][r])
+                } else {
+                    "-".into()
+                }
+            };
+            println!(
+                "{:>7} {:>5} | {:>6} {:>6} | {:>6} {:>6} |         {:>5} {:>5} {:>5} |           {:>5} {:>5} {:>5} | {:>6.2} {:>6.2} | {:>6.0} {:>6.0}",
+                size,
+                row.faces,
+                pct(row.found[0]),
+                pct(row.found[1]),
+                pct(row.fingerprinted[0]),
+                pct(row.fingerprinted[1]),
+                engine_pct(0, 0),
+                engine_pct(0, 1),
+                engine_pct(0, 2),
+                engine_pct(1, 0),
+                engine_pct(1, 1),
+                engine_pct(1, 2),
+                row.extra[0] as f64 / cv,
+                row.extra[1] as f64 / cv,
+                row.ms[0] / cv,
+                row.ms[1] / cv
+            );
+            total.canvases += row.canvases;
+            total.ms[0] += row.ms[0];
+            total.ms[1] += row.ms[1];
+            total.extra[0] += row.extra[0];
+            total.extra[1] += row.extra[1];
+        }
+        let cv = total.canvases.max(1) as f64;
+        println!(
+            "  per canvas: preview pass {:.0} ms, tiled pass {:.0} ms; extra boxes (no pasted face there) A {:.2}, A+B {:.2}",
+            total.ms[0] / cv,
+            total.ms[1] / cv,
+            total.extra[0] as f64 / cv,
+            total.extra[1] as f64 / cv
+        );
+    }
+
+    // Extra detections on real clutter: every portrait with its face painted over, as an original of 3000 and of 4000 px on the long edge (upscaled from
+    // at most 2400, so smoother than a camera's pixels: this under-counts), searched by both passes. Whatever is found is a false detection or a bystander.
+    println!(
+        "\n-- false detections on the portraits with the main face painted over (any box is false, or an unnoticed bystander)"
+    );
+    for we in [3000u32, 4000] {
+        let (mut prev_n, mut added_n, mut upgraded_n, mut photos_n, mut ms) = (0usize, 0usize, 0usize, 0usize, 0.0f64);
+        let mut tiles_n = 0usize;
+        for s in &sources {
+            let p = s.photo;
+            let mut rgb = p.rgb.clone();
+            let b = s.det.bbox;
+            let (x0, y0) = ((b[0] - b[2] * 0.3).max(0.0) as u32, (b[1] - b[3] * 0.3).max(0.0) as u32);
+            let (x1, y1) = (
+                ((b[0] + b[2] * 1.3) as u32).min(p.w),
+                ((b[1] + b[3] * 1.3) as u32).min(p.h),
+            );
+            let mean = {
+                let o = ((y0 * p.w) + x0) as usize * 3;
+                [rgb[o], rgb[o + 1], rgb[o + 2]]
+            };
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let o = (y * p.w + x) as usize * 3;
+                    rgb[o..o + 3].copy_from_slice(&mean);
+                }
+            }
+            let long = p.w.max(p.h);
+            let (w, h) = (
+                (p.w as f32 * we as f32 / long as f32).round() as u32,
+                (p.h as f32 * we as f32 / long as f32).round() as u32,
+            );
+            let (pw, ph) = (
+                (p.w as f32 * 1440.0 / long as f32).round() as u32,
+                (p.h as f32 * 1440.0 / long as f32).round() as u32,
+            );
+            let prev = resize(&rgb, p.w, p.h, pw, ph);
+            let stored = engines[0].1.analyse(&prev, pw, ph).unwrap();
+            prev_n += stored.len();
+            let t = Instant::now();
+            let work = resize(&rgb, p.w, p.h, w, h);
+            let dets = tiles::detect_tiled(engines[0].1.detector(), &work, w, h, &tcfg).unwrap();
+            let known: Vec<Known> = stored
+                .iter()
+                .map(|f| Known {
+                    bbox: frac(&f.detection.bbox, pw, ph),
+                    fingerprinted: f.embedding.is_some(),
+                })
+                .collect();
+            let m = tiles::plan_merge(&known, &dets, w, h, &tcfg);
+            ms += t.elapsed().as_secs_f64() * 1000.0;
+            added_n += m.added.len();
+            upgraded_n += m.upgrades.len();
+            tiles_n += tiles::grid(w, h, &tcfg).len();
+            photos_n += 1;
+        }
+        let n = photos_n.max(1) as f64;
+        println!(
+            "working picture {we} px: {photos_n} photos, preview pass {:.2} faces/photo, tiled pass adds {:.2} and fingerprints {:.2} more per photo ({:.0} ms, {:.1} tiles per photo)",
+            prev_n as f64 / n,
+            added_n as f64 / n,
+            upgraded_n as f64 / n,
+            ms / n,
+            tiles_n as f64 / n
+        );
+    }
+    println!("\nresident memory at the end: {} MB", rss_kb() / 1024);
 }

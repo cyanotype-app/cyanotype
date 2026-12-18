@@ -379,3 +379,213 @@ async fn superseded_models_are_pruned_when_the_new_one_covers_the_library() {
     assert_eq!(count(&t.pool, "SELECT count(*) FROM faces").await, 1);
     t.teardown().await;
 }
+
+async fn next(pool: &PgPool, skip: &[Uuid]) -> anyhow::Result<Option<faces::SmallCandidate>> {
+    faces::next_small_candidate(pool, MODEL, VERSION, faces::SMALL_VERSION, skip).await
+}
+
+#[tokio::test]
+async fn the_small_face_pass_adds_and_upgrades_without_replacing_and_a_rescan_clears_it() {
+    let Some(t) = TestDb::new().await else { return };
+    let owner = user(&t.pool).await;
+    let a = asset(&t.pool, owner, true).await;
+    // Not scanned by the normal pass yet: nothing for the small pass to do.
+    assert!(next(&t.pool, &[]).await.unwrap().is_none());
+    // Two faces: one fingerprinted, one too small for it.
+    faces::store(&t.pool, a, MODEL, VERSION, &[face(1, true), face(2, false)])
+        .await
+        .unwrap();
+    let c = next(&t.pool, &[])
+        .await
+        .unwrap()
+        .expect("a scanned photo the pass has not seen");
+    assert_eq!((c.asset_id, c.owner_id, c.edited), (a, owner, false));
+    let known = faces::known_faces(&t.pool, a, MODEL).await.unwrap();
+    assert_eq!(
+        known.iter().map(|k| k.fingerprinted).collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    // The owner has put the small one in a person.
+    let person: Uuid = sqlx::query_scalar("INSERT INTO people (owner_id, name) VALUES ($1, 'P') RETURNING id")
+        .bind(owner)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE faces SET person_id = $1, assigned_by = 'user' WHERE id = $2")
+        .bind(person)
+        .bind(known[1].id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    // ... and the fingerprinted one in another.
+    let person2: Uuid = sqlx::query_scalar("INSERT INTO people (owner_id, name) VALUES ($1, 'Q') RETURNING id")
+        .bind(owner)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE faces SET person_id = $1, assigned_by = 'user' WHERE id = $2")
+        .bind(person2)
+        .bind(known[0].id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let found = faces::SmallFound {
+        upgrades: vec![(known[1].id, face(5, true))],
+        added: vec![face(7, true)],
+    };
+    // The photo moved on (another version of the scan): nothing is written.
+    assert!(
+        !faces::store_small(&t.pool, a, MODEL, VERSION + 1, faces::SMALL_VERSION, &found, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM faces WHERE small").await, 0);
+    assert!(
+        faces::store_small(&t.pool, a, MODEL, VERSION, faces::SMALL_VERSION, &found, None)
+            .await
+            .unwrap()
+    );
+    // The upgraded row is the same row, with the person; the added one is new, after the others, and both are marked.
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(Uuid, i16, bool, bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, idx, small, embedding IS NOT NULL, person_id FROM faces WHERE asset_id = $1 ORDER BY idx",
+    )
+    .bind(a)
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        (rows[0].2, rows[0].3),
+        (false, true),
+        "the fingerprinted face is untouched"
+    );
+    assert_eq!(
+        (rows[1].0, rows[1].2, rows[1].3, rows[1].4),
+        (known[1].id, true, true, Some(person))
+    );
+    assert_eq!((rows[2].1, rows[2].2, rows[2].3), (2, true, true));
+    let scan: (i32, Option<i32>, Option<i32>, Option<String>) =
+        sqlx::query_as("SELECT faces, small_version, small_faces, small_note FROM face_scans WHERE asset_id = $1")
+            .bind(a)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        scan,
+        (2, Some(faces::SMALL_VERSION), Some(2), None),
+        "`faces` still counts the preview pass's"
+    );
+    assert!(next(&t.pool, &[]).await.unwrap().is_none(), "a photo is visited once");
+    let p = faces::small_progress(&t.pool, Some(owner), MODEL, VERSION, faces::SMALL_VERSION)
+        .await
+        .unwrap();
+    assert_eq!((p.scanned, p.total, p.skipped, p.faces), (1, 1, 0, 2));
+    // Setting the version of the pass higher visits it again, without a rescan of the preview.
+    assert!(
+        faces::next_small_candidate(&t.pool, MODEL, VERSION, faces::SMALL_VERSION + 1, &[])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A normal scan (a new model or version of it) replaces every face of the model, the small ones too, and clears the pass. A decision about a face the
+    // preview scan finds again is carried (here by fingerprint). One about a small face it cannot find is not lost: that face stays as a face of the model
+    // without a fingerprint, at the same place, with the person, until the pass runs again and gives it one in the same row.
+    faces::store(&t.pool, a, MODEL, VERSION, &[face(1, true), face(2, false)])
+        .await
+        .unwrap();
+    #[allow(clippy::type_complexity)]
+    let after: Vec<(Uuid, Option<Uuid>, bool, bool)> = sqlx::query_as(
+        "SELECT id, person_id, small, embedding IS NOT NULL FROM faces WHERE asset_id = $1 ORDER BY idx",
+    )
+    .bind(a)
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        after.iter().map(|r| (r.1, r.2, r.3)).collect::<Vec<_>>(),
+        vec![
+            (Some(person2), false, true),
+            (None, false, false),
+            (Some(person), true, false)
+        ]
+    );
+    let c = next(&t.pool, &[])
+        .await
+        .unwrap()
+        .expect("the pass runs again after a rescan");
+    let kept_small = after[2].0;
+    let known = faces::known_faces(&t.pool, a, MODEL).await.unwrap();
+    assert_eq!(known.len(), 3);
+    assert!(!known[2].fingerprinted && known[2].id == kept_small);
+    // The pass finds it again: the fingerprint arrives in the same row, and the person is still there.
+    let again = faces::SmallFound {
+        upgrades: vec![(kept_small, face(5, true))],
+        added: vec![],
+    };
+    assert!(
+        faces::store_small(&t.pool, a, MODEL, VERSION, faces::SMALL_VERSION, &again, None)
+            .await
+            .unwrap()
+    );
+    let row: (Option<Uuid>, bool, bool) =
+        sqlx::query_as("SELECT person_id, embedding IS NOT NULL, small FROM faces WHERE id = $1")
+            .bind(kept_small)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (Some(person), true, true));
+    // A rotate or crop is another matter: the place is the old picture's, so a small face nobody finds again there is not kept.
+    assert!(faces::forget_and_requeue(&t.pool, a, VERSION, false).await.unwrap());
+    faces::store(&t.pool, a, MODEL, VERSION, &[face(1, true), face(2, false)])
+        .await
+        .unwrap();
+    assert_eq!(count(&t.pool, "SELECT count(*) FROM faces WHERE small").await, 0);
+    assert_eq!(
+        count(
+            &t.pool,
+            "SELECT count(*) FROM faces WHERE person_id = (SELECT id FROM people WHERE name = 'P')"
+        )
+        .await,
+        0
+    );
+    // An edited photo is recorded without a look, whatever its note; a recorded note is counted as skipped.
+    sqlx::query("UPDATE assets SET recipe = '{\"rotate\":90}' WHERE id = $1")
+        .bind(a)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(
+        !faces::store_small(&t.pool, a, MODEL, VERSION, faces::SMALL_VERSION, &found, None)
+            .await
+            .unwrap(),
+        "an edit came meanwhile: the result is not written"
+    );
+    let c2 = next(&t.pool, &[]).await.unwrap().unwrap();
+    assert!(c2.edited && c2.asset_id == c.asset_id);
+    assert!(
+        faces::store_small(
+            &t.pool,
+            a,
+            MODEL,
+            VERSION,
+            faces::SMALL_VERSION,
+            &faces::SmallFound::default(),
+            Some(faces::NOTE_EDITED)
+        )
+        .await
+        .unwrap()
+    );
+    let p = faces::small_progress(&t.pool, None, MODEL, VERSION, faces::SMALL_VERSION)
+        .await
+        .unwrap();
+    assert_eq!((p.scanned, p.total, p.skipped, p.faces), (1, 1, 1, 0));
+    // Photos that failed in this process are left out of the next pick.
+    assert!(
+        faces::next_small_candidate(&t.pool, MODEL, VERSION, faces::SMALL_VERSION + 1, &[a])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    t.teardown().await;
+}

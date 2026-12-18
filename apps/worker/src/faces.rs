@@ -1,5 +1,5 @@
 //! The `faces` job: the faces in each photo and a fingerprint of each, found in the photo's `preview.webp` (never the original, so
-//! there is no big decode), stored in `faces` for the People feature to group (`docs/faces.md`). Switched on by `FACES_ENABLED`; off, none of
+//! there is no big decode; the opt-in small-face pass, `faces_small`, is the one exception), stored in `faces` for the People feature to group (`docs/faces.md`). Switched on by `FACES_ENABLED`; off, none of
 //! this runs and no job is queued.
 //!
 //! Like text reading it is background work in a loop of its own, and the *least* urgent kind: it takes a job only when no
@@ -99,19 +99,22 @@ pub fn config(threads: usize) -> EngineConfig {
 struct Status {
     model: Option<&'static Model>,
     threads: usize,
+    small_faces: bool,
     error: Option<(String, time::OffsetDateTime)>,
 }
 static STATUS: Mutex<Status> = Mutex::new(Status {
     model: None,
     threads: 0,
+    small_faces: false,
     error: None,
 });
 
 /// Say which recognizer and how many threads this worker runs, for the heartbeat (also when its model files are missing).
-pub fn announce(model: &'static Model, threads: usize) {
+pub fn announce(model: &'static Model, threads: usize, small_faces: bool) {
     let mut st = STATUS.lock().unwrap_or_else(|p| p.into_inner());
     st.model = Some(model);
     st.threads = threads;
+    st.small_faces = small_faces;
 }
 
 fn note_unavailable(e: &anyhow::Error) {
@@ -136,6 +139,7 @@ pub fn heartbeat() -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "recognizer": m.setting,
         "threads": st.threads,
+        "small_faces": st.small_faces,
         "weights_present": dir.join(m.recognizer_file).exists(),
         "last_download_error": st.error.as_ref().map(|(e, _)| e),
         "last_download_error_at": st.error.as_ref().and_then(|(_, t)| rfc(*t)),
@@ -147,6 +151,8 @@ pub struct Finder {
     /// The recognizer this worker runs (`FACES_RECOGNIZER`, resolved once at start).
     pub model: &'static Model,
     threads: usize,
+    /// `FACES_SMALL_FACES`: after the normal jobs, search the originals for faces too small for the preview (`faces_small`).
+    small_faces: bool,
     engine: Mutex<Option<(Arc<Engine>, Instant)>>,
     /// The downloaded weights were checked this run (an opt-in model only): hashed once per process, not per load.
     verified: std::sync::atomic::AtomicBool,
@@ -155,11 +161,12 @@ pub struct Finder {
 }
 
 impl Finder {
-    pub fn new(threads: usize, model: &'static Model) -> Self {
-        announce(model, threads);
+    pub fn new(threads: usize, model: &'static Model, small_faces: bool) -> Self {
+        announce(model, threads, small_faces);
         Self {
             model,
             threads,
+            small_faces,
             engine: Mutex::new(None),
             verified: std::sync::atomic::AtomicBool::new(false),
             download_dir: None,
@@ -193,7 +200,7 @@ impl Finder {
         self.weights().await.map(|_| ())
     }
 
-    async fn engine(&self) -> Result<Arc<Engine>> {
+    pub(crate) async fn engine(&self) -> Result<Arc<Engine>> {
         if let Some((e, used)) = self.engine.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             *used = Instant::now();
             return Ok(e.clone());
@@ -259,6 +266,8 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
     let foreground: Vec<&str> = foreground_kinds().collect();
     let mut last_sweep: Option<Instant> = None;
     let mut download_pause = DOWNLOAD_PAUSE;
+    // Photos whose small-face pass failed (storage, database) in this process: not tried again until it restarts, so one bad object does not stop the others.
+    let mut small_failed: Vec<Uuid> = Vec::new();
     loop {
         metrics::global().gauge(
             "faces.model_loaded",
@@ -311,6 +320,11 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
             }
         };
         let Some(job) = job else {
+            // Nothing to scan: the small-face pass, if it is on, takes one photo under the same permit and the loop looks for foreground work and normal jobs again.
+            if finder.small_faces && small_pass(&ctx, &finder, &mut small_failed).await {
+                drop(permit);
+                continue;
+            }
             drop(permit);
             if finder.loaded() {
                 finder.unload_if_idle();
@@ -336,6 +350,43 @@ pub async fn run_loop(ctx: Arc<Ctx>, finder: Arc<Finder>, waker: jobs::JobWaker,
             .await;
         drop(permit);
     }
+}
+
+/// One step of the small-face pass: the next photo that has not been through it, if any. Returns whether a photo was visited (the loop then looks for
+/// other work before the next), `false` when everything is covered or the pass cannot go on for now.
+async fn small_pass(ctx: &Arc<Ctx>, finder: &Arc<Finder>, failed: &mut Vec<Uuid>) -> bool {
+    let m = finder.model;
+    // Weights first, as for the normal job: a model that cannot be had is the normal job's trouble to report.
+    if finder.ready().await.is_err() {
+        return false;
+    }
+    let c = match store::next_small_candidate(&ctx.db, m.name, store::VERSION, store::SMALL_VERSION, failed).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "small faces: could not find the next photo");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return false;
+        }
+    };
+    let span = tracing::info_span!("small_faces", asset.id = %c.asset_id);
+    match crate::faces_small::run_one(ctx, finder, &c).instrument(span).await {
+        Ok(crate::faces_small::Done::Searched(n)) => {
+            tracing::debug!(asset.id = %c.asset_id, faces = n, "small faces: searched")
+        }
+        Ok(crate::faces_small::Done::Skipped(note)) => {
+            tracing::info!(asset.id = %c.asset_id, note, "small faces: not searched")
+        }
+        Ok(crate::faces_small::Done::Moved) => {
+            tracing::debug!(asset.id = %c.asset_id, "small faces: the photo moved on while it was searched")
+        }
+        Err(e) => {
+            tracing::error!(asset.id = %c.asset_id, error = %format!("{e:#}"), "small faces failed; not tried again until the worker restarts");
+            metrics::global().count("faces.small.failed", 1, &[("model", m.name)]);
+            failed.push(c.asset_id);
+        }
+    }
+    true
 }
 
 /// Queue what has not been scanned by the current model (a library that existed before, a model switch, lost jobs); once
@@ -525,7 +576,7 @@ mod tests {
 
     #[test]
     fn the_heartbeat_reports_the_recognizer_and_the_last_trouble_with_its_weights() {
-        announce(&store::ARCFACE_MBF, 2);
+        announce(&store::ARCFACE_MBF, 2, false);
         note_unavailable(&anyhow::anyhow!(
             "download https://example.invalid/m.onnx: connection refused"
         ));
@@ -543,7 +594,7 @@ mod tests {
         assert!(h["last_download_error_at"].is_string());
         note_available();
         assert!(heartbeat().unwrap()["last_download_error"].is_null());
-        announce(&store::SFACE, 1);
+        announce(&store::SFACE, 1, false);
     }
 
     #[test]
@@ -672,7 +723,7 @@ mod tests {
     async fn a_photo_without_faces_is_scanned_and_recorded_and_scanning_again_changes_nothing() {
         let Some(env) = Env::new().await else { return };
         let owner = owner(&env.pool).await;
-        let finder = Arc::new(Finder::new(1, &store::SFACE));
+        let finder = Arc::new(Finder::new(1, &store::SFACE, false));
         let (id, job) = env.asset(owner, Some(preview_of("beach"))).await;
         assert!(!finder.loaded());
         assert!(matches!(process(&env.ctx, &finder, &job).await.unwrap(), Outcome::Done));
@@ -694,7 +745,7 @@ mod tests {
     async fn a_portrait_gets_one_face_with_a_fingerprint_and_running_again_replaces_it() {
         let Some(env) = Env::new().await else { return };
         let owner = owner(&env.pool).await;
-        let finder = Arc::new(Finder::new(1, &store::SFACE));
+        let finder = Arc::new(Finder::new(1, &store::SFACE, false));
         let img = image::open(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/cyanotype-faces/tests/fixtures/person_b2.jpg"),
         )
@@ -771,6 +822,192 @@ mod tests {
         env.teardown().await;
     }
 
+    /// A 6000 x 4000 JPEG original (smooth coloured background) with a portrait of `person_b2` pasted in so that its face is `face_px` px on the shorter side
+    /// there, and the 1440 px WebP preview the thumbnail job would make of it. Returns both and the pasted face's box as fractions of the picture.
+    async fn small_face_original(finder: &Finder, face_px: f32) -> (Vec<u8>, Vec<u8>, [f32; 4]) {
+        let portrait = image::open(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/cyanotype-faces/tests/fixtures/person_b2.jpg"),
+        )
+        .unwrap()
+        .to_rgb8();
+        let engine = finder.engine().await.unwrap();
+        let (pw, ph) = portrait.dimensions();
+        let det = engine.detector().detect(portrait.as_raw(), pw, ph).unwrap()[0];
+        let s = face_px / det.bbox[2].min(det.bbox[3]);
+        let small = image::imageops::resize(
+            &portrait,
+            (pw as f32 * s) as u32,
+            (ph as f32 * s) as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        let (w, h) = (6000u32, 4000u32);
+        let mut canvas = image::RgbImage::from_fn(w, h, |x, y| {
+            let n = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) >> 27;
+            image::Rgb([
+                (70 + x * 90 / w + n) as u8,
+                (90 + y * 80 / h + n) as u8,
+                (130 + (x + y) * 40 / (w + h) + n) as u8,
+            ])
+        });
+        let (ox, oy) = (2400u32, 1300u32);
+        image::imageops::replace(&mut canvas, &small, i64::from(ox), i64::from(oy));
+        let b = [
+            (ox as f32 + det.bbox[0] * s) / w as f32,
+            (oy as f32 + det.bbox[1] * s) / h as f32,
+            det.bbox[2] * s / w as f32,
+            det.bbox[3] * s / h as f32,
+        ];
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode_image(&canvas)
+            .unwrap();
+        let img = image::DynamicImage::ImageRgb8(canvas);
+        let (pw, ph) = crate::imaging::fit_within(w, h, crate::imaging::PREVIEW_EDGE);
+        let preview = crate::imaging::encode_webp(&crate::imaging::resize(&img, pw, ph).unwrap(), 80.0).unwrap();
+        (jpeg, preview, b)
+    }
+
+    #[tokio::test]
+    async fn the_small_face_pass_fingerprints_a_face_the_preview_could_not_and_keeps_the_owners_decisions() {
+        let Some(env) = Env::new().await else { return };
+        let owner = owner(&env.pool).await;
+        let finder = Arc::new(Finder::new(1, &store::SFACE, true));
+        // A face of about 26 px in the preview: found there, but under the 32 px a fingerprint needs.
+        let (jpeg, preview, want) = small_face_original(&finder, 26.0 * 6000.0 / 1440.0).await;
+        use sha2::Digest as _;
+        let sha: [u8; 32] = sha2::Sha256::digest(&jpeg).into();
+        let key = keys::original(owner, &sha, "jpg");
+        env.ctx
+            .storage
+            .put_bytes(&key, jpeg.clone(), "image/jpeg")
+            .await
+            .unwrap();
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO assets (owner_id, sha256, original_key, original_name, content_type, size_bytes, thumbhash, width, height)
+             VALUES ($1, $2, $3, 'p.jpg', 'image/jpeg', $4, '\\x01', 6000, 4000) RETURNING id",
+        )
+        .bind(owner)
+        .bind(&sha[..])
+        .bind(&key)
+        .bind(jpeg.len() as i64)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        env.ctx
+            .storage
+            .put_bytes(&keys::preview(owner, id), preview, "image/webp")
+            .await
+            .unwrap();
+        store::enqueue_for_asset(&env.pool, id, store::VERSION).await.unwrap();
+        let job = jobs::claim(&env.pool, jobs::KIND_FACES).await.unwrap().unwrap();
+        assert!(matches!(process(&env.ctx, &finder, &job).await.unwrap(), Outcome::Done));
+        let before: Vec<(Uuid, bool, bool)> =
+            sqlx::query_as("SELECT id, embedding IS NOT NULL, small FROM faces WHERE asset_id = $1")
+                .bind(id)
+                .fetch_all(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(before.len(), 1, "the preview pass finds the face");
+        assert!(!before[0].1 && !before[0].2, "but cannot fingerprint it: {before:?}");
+        // The owner has already put it in a person.
+        let person: Uuid =
+            sqlx::query_scalar("INSERT INTO people (owner_id, name) VALUES ($1, 'Person A') RETURNING id")
+                .bind(owner)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE faces SET person_id = $1, assigned_by = 'user' WHERE asset_id = $2")
+            .bind(person)
+            .bind(id)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        // The pass: the photo is the next candidate, and its result is the same row with a fingerprint.
+        let cand = store::next_small_candidate(&env.pool, store::SFACE.name, store::VERSION, store::SMALL_VERSION, &[])
+            .await
+            .unwrap()
+            .expect("a scanned photo that the pass has not seen");
+        assert_eq!(cand.asset_id, id);
+        let done = crate::faces_small::run_one(&env.ctx, &finder, &cand).await.unwrap();
+        assert!(matches!(done, crate::faces_small::Done::Searched(1)));
+        #[allow(clippy::type_complexity)]
+        let after: Vec<(Uuid, bool, bool, Option<Uuid>, String, f32, f32, f32, f32)> = sqlx::query_as(
+            "SELECT id, embedding IS NOT NULL, small, person_id, assigned_by, box_x, box_y, box_w, box_h FROM faces WHERE asset_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(after.len(), 1, "no duplicate: {after:?}");
+        let (fid, fp, small, who, by, x, y, w, h) = after[0].clone();
+        assert_eq!(fid, before[0].0, "the row, and so what was decided about it, stays");
+        assert!(fp && small, "fingerprinted by the small pass");
+        assert_eq!((who, by.as_str()), (Some(person), "user"));
+        // The box is where the face was pasted, as fractions of the picture (the preview's frame too).
+        assert!(
+            (x - want[0]).abs() < 0.01
+                && (y - want[1]).abs() < 0.01
+                && (w - want[2]).abs() < 0.01
+                && (h - want[3]).abs() < 0.015,
+            "{:?} against {want:?}",
+            (x, y, w, h)
+        );
+        let (version, n, note): (Option<i32>, Option<i32>, Option<String>) =
+            sqlx::query_as("SELECT small_version, small_faces, small_note FROM face_scans WHERE asset_id = $1")
+                .bind(id)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!((version, n, note), (Some(store::SMALL_VERSION), Some(1), None));
+        let p = store::small_progress(&env.pool, None, store::SFACE.name, store::VERSION, store::SMALL_VERSION)
+            .await
+            .unwrap();
+        assert_eq!((p.scanned, p.total, p.skipped, p.faces), (1, 1, 0, 1));
+        // Nothing left to do; and a photo is not searched twice.
+        assert!(
+            store::next_small_candidate(&env.pool, store::SFACE.name, store::VERSION, store::SMALL_VERSION, &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A normal rescan (a new preview, a model switch) replaces the faces, carries the person to the new one by its fingerprint or box, and
+        // clears the small pass, which then runs again: switching the setting never rescans the preview, a rescan always redoes the pass.
+        assert!(matches!(process(&env.ctx, &finder, &job).await.unwrap(), Outcome::Done));
+        assert!(
+            store::next_small_candidate(&env.pool, store::SFACE.name, store::VERSION, store::SMALL_VERSION, &[])
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let kept: Vec<(Option<Uuid>, String)> =
+            sqlx::query_as("SELECT person_id, assigned_by FROM faces WHERE asset_id = $1")
+                .bind(id)
+                .fetch_all(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, vec![(Some(person), "user".to_string())]);
+        // An edited photo is not searched: its preview is of the edited picture. The note says so.
+        sqlx::query("UPDATE assets SET recipe = '{\"rotate\":90}' WHERE id = $1")
+            .bind(id)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let cand = store::next_small_candidate(&env.pool, store::SFACE.name, store::VERSION, store::SMALL_VERSION, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cand.edited);
+        let done = crate::faces_small::run_one(&env.ctx, &finder, &cand).await.unwrap();
+        assert!(matches!(done, crate::faces_small::Done::Skipped(n) if n == store::NOTE_EDITED));
+        let note: Option<String> = sqlx::query_scalar("SELECT small_note FROM face_scans WHERE asset_id = $1")
+            .bind(id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(note.as_deref(), Some(store::NOTE_EDITED));
+        env.teardown().await;
+    }
+
     /// An opt-in recognizer and a switch to it, end to end with the real networks, when the weights are at hand: `FACES_TEST_WEIGHTS_DIR`
     /// holds `arcface_mbf_w600k.onnx` (the bake-off's file name; nothing fetches it, so CI skips this). The file is placed under the name
     /// the worker keeps it as, which also runs the "a verified file is reused" path (the sha256 is the pinned one, or this fails).
@@ -787,9 +1024,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cyanotype-face-weights-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&weights, dir.join(store::ARCFACE_MBF.recognizer_file)).unwrap();
-        let mut mbf = Finder::new(1, &store::ARCFACE_MBF);
+        let mut mbf = Finder::new(1, &store::ARCFACE_MBF, false);
         mbf.download_dir = Some(dir.clone());
-        let (mbf, sface) = (Arc::new(mbf), Arc::new(Finder::new(1, &store::SFACE)));
+        let (mbf, sface) = (Arc::new(mbf), Arc::new(Finder::new(1, &store::SFACE, false)));
         let img = image::open(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/cyanotype-faces/tests/fixtures/person_b2.jpg"),
         )
@@ -903,7 +1140,7 @@ mod tests {
     async fn photos_that_are_not_scanned_are_skipped_and_failures_are_sorted() {
         let Some(env) = Env::new().await else { return };
         let owner = owner(&env.pool).await;
-        let finder = Arc::new(Finder::new(1, &store::SFACE));
+        let finder = Arc::new(Finder::new(1, &store::SFACE, false));
         let (purging, j_purging) = env.asset(owner, Some(preview_of("car"))).await;
         let (hidden, j_hidden) = env.asset(owner, Some(preview_of("cat"))).await;
         let (gone, j_gone) = env.asset(owner, Some(preview_of("dog"))).await;
@@ -980,7 +1217,7 @@ mod tests {
             "the older model's records stay while the new one has not covered the library"
         );
         // Scan both; the next sweep finds nothing missing and drops the older model's records.
-        let finder = Arc::new(Finder::new(1, &store::SFACE));
+        let finder = Arc::new(Finder::new(1, &store::SFACE, false));
         while let Some(job) = jobs::claim(&env.pool, jobs::KIND_FACES).await.unwrap() {
             assert!(matches!(process(&env.ctx, &finder, &job).await.unwrap(), Outcome::Done));
             jobs::complete(&env.pool, job.id).await.unwrap();

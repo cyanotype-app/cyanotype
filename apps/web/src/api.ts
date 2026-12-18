@@ -222,11 +222,14 @@ export interface FacesHealth {
   settings: { name: string; value: string | number | null }[];
   /** Library-wide scan of the active model; null while faces are off. */
   progress: { scanned: number; total: number; found: number; queued: number; running: number; failed: number; model: string; percent: number } | null;
+  /** The opt-in pass over the originals (`FACES_SMALL_FACES`): photos it has been through of those scanned, those it skipped with a note, faces it added. Null while it is off. */
+  small_progress?: { scanned: number; total: number; skipped: number; faces: number } | null;
   worker: {
     host: string;
     reporting: boolean;
     recognizer: string | null;
     threads: number | null;
+    small_faces?: boolean | null;
     weights_present: boolean | null;
     last_download_error: string | null;
     last_download_error_at: string | null;

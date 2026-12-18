@@ -57,6 +57,14 @@ export function scanLine(p: NonNullable<FacesHealth["progress"]>): string {
   return extra.length ? `${base} · ${extra.join(", ")}` : base;
 }
 
+/** "300 of 1,200 photos searched for small faces (25%) · 41 faces added · 120 skipped (edited or no larger than the preview)". */
+export function smallScanLine(p: NonNullable<FacesHealth["small_progress"]>): string {
+  if (p.total === 0) return "No scanned photos to search yet.";
+  const n = (v: number) => v.toLocaleString("en-US");
+  const base = `${n(p.scanned)} of ${n(p.total)} photos searched for small faces (${Math.floor((p.scanned * 100) / p.total)}%) · ${n(p.faces)} faces added`;
+  return p.skipped > 0 ? `${base} · ${n(p.skipped)} skipped (edited, or no larger than the preview)` : base;
+}
+
 /** The worker's memory limit from its cgroup, or null when it does not know. */
 export function memoryLimitLine(bytes: number | null | undefined): string | null {
   return bytes ? `Worker memory limit ${bytesLabel(bytes)}` : null;

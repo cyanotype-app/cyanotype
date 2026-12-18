@@ -3,9 +3,12 @@
 //!
 //!   FACES_MODEL_DIR=models/faces SEARCH_MODEL_DIR=models \
 //!     cargo run --release -p cyanotype-faces --example bench -- [--threads N] [--long-edge PX] [--detect-edge PX] [--clip] [--rounds N] \
-//!       [--arcface FILE] photo.jpg...
+//!       [--arcface FILE] [--small-edge PX] photo.jpg...
 //!
 //! `--arcface FILE` runs an ArcFace recognizer (the opt-in InsightFace ones, docs/faces.md) from FILE instead of SFace from `FACES_MODEL_DIR`.
+//!
+//! `--small-edge PX` also runs the tiled small-face search (`cyanotype_faces::tiles`, docs/faces.md "Small faces, opt in") over every photo scaled to PX on the
+//! long edge (the working picture the worker would decode), merged with the preview pass of the same photo, and prints time per photo and the peak resident memory.
 //!
 //! Every photo is scaled to `--long-edge` pixels (default 1440, the size of a stored preview) and put through the whole job:
 //! detection, alignment, fingerprints. `--clip` loads the search model's image tower first and runs a few embeddings, so the
@@ -42,6 +45,7 @@ fn main() -> Result<()> {
     let mut rounds = 3usize;
     let mut clip = false;
     let mut arcface: Option<std::path::PathBuf> = None;
+    let mut small_edge = 0u32;
     let mut detect_edge = EngineConfig::default().detector.long_edge;
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -52,6 +56,7 @@ fn main() -> Result<()> {
             "--rounds" => rounds = args.next().context("--rounds N")?.parse()?,
             "--detect-edge" => detect_edge = args.next().context("--detect-edge PX")?.parse()?,
             "--clip" => clip = true,
+            "--small-edge" => small_edge = args.next().context("--small-edge PX")?.parse()?,
             "--arcface" => arcface = Some(args.next().context("--arcface FILE")?.into()),
             _ => {
                 // A directory stands for the JPEGs in it.
@@ -190,6 +195,68 @@ fn main() -> Result<()> {
             t.elapsed().as_secs_f64() * 1000.0 / n.max(1) as f64
         );
     }
+    if small_edge > 0 {
+        small(&engine, &files, long_edge, small_edge)?;
+    }
     drop(clip_encoder);
+    Ok(())
+}
+
+/// The tiled search over each photo at `edge` px, merged with the preview pass at `preview` px: time per photo (median, p95) and the peak memory.
+fn small(engine: &Engine, files: &[String], preview: u32, edge: u32) -> Result<()> {
+    use cyanotype_faces::tiles::{self, Known, TileConfig};
+    let cfg = TileConfig::default();
+    let scaled = |f: &String, to: u32| -> Result<(Vec<u8>, u32, u32)> {
+        let img = image::open(f).with_context(|| f.clone())?;
+        let s = to as f32 / img.width().max(img.height()) as f32;
+        let img = img.resize_exact(
+            ((img.width() as f32 * s).round() as u32).max(1),
+            ((img.height() as f32 * s).round() as u32).max(1),
+            image::imageops::FilterType::Triangle,
+        );
+        let rgb = img.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        Ok((rgb.into_raw(), w, h))
+    };
+    mem("before the tiled search");
+    let (mut ms, mut tile_n, mut added, mut upgraded) = (Vec::new(), 0usize, 0usize, 0usize);
+    for f in files {
+        let (prev, pw, ph) = scaled(f, preview)?;
+        let stored = engine.analyse(&prev, pw, ph)?;
+        drop(prev);
+        let (rgb, w, h) = scaled(f, edge)?;
+        let t = Instant::now();
+        let dets = tiles::detect_tiled(engine.detector(), &rgb, w, h, &cfg)?;
+        let known: Vec<Known> = stored
+            .iter()
+            .map(|s| Known {
+                bbox: [
+                    s.detection.bbox[0] / pw as f32,
+                    s.detection.bbox[1] / ph as f32,
+                    s.detection.bbox[2] / pw as f32,
+                    s.detection.bbox[3] / ph as f32,
+                ],
+                fingerprinted: s.embedding.is_some(),
+            })
+            .collect();
+        let m = tiles::plan_merge(&known, &dets, w, h, &cfg);
+        for d in m.added.iter().chain(m.upgrades.iter().map(|(_, d)| d)) {
+            engine.embed_face(&rgb, w, h, d)?;
+        }
+        ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        tile_n += tiles::grid(w, h, &cfg).len();
+        added += m.added.len();
+        upgraded += m.upgrades.len();
+    }
+    ms.sort_by(f64::total_cmp);
+    let q = |p: f64| ms[((ms.len() - 1) as f64 * p) as usize];
+    println!(
+        "tiled search at {edge} px: {} photos, {:.1} tiles each, median {:.0} ms, p95 {:.0} ms per photo (search, merge and fingerprints; not the decode); {added} faces added and {upgraded} given a fingerprint",
+        files.len(),
+        tile_n as f64 / files.len() as f64,
+        q(0.5),
+        q(0.95)
+    );
+    mem("after the tiled search");
     Ok(())
 }

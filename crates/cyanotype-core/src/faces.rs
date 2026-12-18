@@ -97,6 +97,12 @@ pub const MODELS: [&Model; 3] = [&SFACE, &ARCFACE_MBF, &ARCFACE_R50];
 
 pub const VERSION: i32 = 1;
 
+/// Version of the small-face pass (`face_scans.small_version`, docs/faces.md, "Small faces, opt in"). A higher one searches every photo's pixels
+/// again, without touching what the preview pass found; it is not [`VERSION`], so changing it never rescans the preview.
+pub const SMALL_VERSION: i32 = 1;
+/// The setting that turns the small-face pass on.
+pub const SMALL_VAR: &str = "FACES_SMALL_FACES";
+
 /// The settings that pick the recognizer and accept the InsightFace licence.
 pub const RECOGNIZER_VAR: &str = "FACES_RECOGNIZER";
 pub const LICENSE_VAR: &str = "FACES_ACCEPT_INSIGHTFACE_LICENSE";
@@ -163,6 +169,24 @@ pub fn parse_enabled(v: Option<&str>) -> bool {
     )
 }
 
+/// `FACES_SMALL_FACES`: `1`, `true`, `yes` or `on` (any case) switch the small-face pass on, `0`, `false`, `no`, `off`, empty or unset leave it off. Anything
+/// else is an error that names the variable, like the other `FACES_*` settings: a typo is found at start, not after a library was searched with the wrong setting.
+pub fn small_faces_from(v: Option<&str>) -> Result<bool> {
+    let Some(v) = v.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+        return Ok(false);
+    };
+    match v.as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!("{SMALL_VAR}={v:?} is not a yes or a no; use 1 or 0 (or true, false, yes, no, on, off)"),
+    }
+}
+
+/// [`small_faces_from`] the environment. Each service calls it once at start, also with the feature off.
+pub fn small_faces_from_env() -> Result<bool> {
+    small_faces_from(std::env::var(SMALL_VAR).ok().as_deref())
+}
+
 /// One face to store. Coordinates are fractions (0..1) of the photo's preview image.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewFace {
@@ -190,7 +214,8 @@ pub async fn store(db: &PgPool, asset_id: Uuid, model: &str, version: i32, faces
     let scanned = sqlx::query(
         "INSERT INTO face_scans (asset_id, model, version, faces)
          SELECT id, $2, $3, $4 FROM assets WHERE id = $1 AND purging_at IS NULL
-         ON CONFLICT (asset_id, model) DO UPDATE SET version = EXCLUDED.version, faces = EXCLUDED.faces, scanned_at = now()",
+         ON CONFLICT (asset_id, model) DO UPDATE SET version = EXCLUDED.version, faces = EXCLUDED.faces, scanned_at = now(),
+             small_version = NULL, small_faces = NULL, small_note = NULL",
     )
     .bind(asset_id)
     .bind(model)
@@ -232,7 +257,10 @@ pub async fn store(db: &PgPool, asset_id: Uuid, model: &str, version: i32, faces
     }
     // An id that is not one of ours (a test's "older model") is read on SFace's scale: it is only the same-face cosine, among one model's own faces.
     let same_face = Model::by_name(model).map_or(people_math::SAME_FACE, |m| m.thresholds.same_face);
-    earlier.carry(&mut tx, model, faces, &ids, same_face).await?;
+    let matched = earlier.carry(&mut tx, model, faces, &ids, same_face).await?;
+    earlier
+        .keep_small(&mut tx, asset_id, model, version, &matched, faces.len())
+        .await?;
     // The photo belongs to this model now. The scan records of the others go, so that for them it is unscanned again: if the owner
     // switches back before the library is covered, the sweep scans this photo again (and the decisions come back by box) instead of
     // finding a record, queueing nothing and pruning the rows that hold the decisions. Without a record their rows are not read by anything.
@@ -270,12 +298,17 @@ struct EarlierFace {
     person_id: Option<Uuid>,
     assigned_by: String,
     not_face: bool,
+    /// Found, or given its fingerprint, by the small-face pass (docs/faces.md, "Small faces, opt in").
+    small: bool,
+    landmarks: Vec<f32>,
+    score: f32,
 }
 
 impl Earlier {
     async fn load(db: &mut sqlx::PgConnection, asset_id: Uuid) -> Result<Self> {
         let rows: Vec<EarlierFace> = sqlx::query_as(
-            "SELECT id, model, box_x, box_y, box_w, box_h, embedding::text AS embedding, person_id, assigned_by, not_face
+            "SELECT id, model, box_x, box_y, box_w, box_h, embedding::text AS embedding, person_id, assigned_by, not_face,
+                    small, landmarks, score
              FROM faces WHERE asset_id = $1 ORDER BY model, idx",
         )
         .bind(asset_id)
@@ -304,24 +337,10 @@ impl Earlier {
             || self.rows.iter().any(|r| r.person_id.is_some() || r.not_face)
     }
 
-    /// Hand the decisions on to the new faces `ids` (stored from `new`, in order).
-    async fn carry(
-        &self,
-        db: &mut sqlx::PgConnection,
-        model: &str,
-        new: &[NewFace],
-        ids: &[Uuid],
-        same_face: f32,
-    ) -> Result<()> {
-        if !self.carries() || new.is_empty() {
-            // Nothing to hand on, or nothing to hand it to: the person stays, the face is gone.
-            return Ok(());
-        }
-        // Only faces somebody decided about are candidates. Otherwise an undecided row of the model being scanned (the one this scan
-        // replaces) matches its own new face first, by fingerprint, and the decided row of another model (a switch half way, or back)
-        // never gets its turn.
-        let decided: Vec<&EarlierFace> = self
-            .rows
+    /// The earlier faces somebody decided about. Only they are candidates for handing on. Otherwise an undecided row of the model being scanned (the one
+    /// this scan replaces) matches its own new face first, by fingerprint, and the decided row of another model (a switch half way, or back) never gets its turn.
+    fn decided(&self) -> Vec<&EarlierFace> {
+        self.rows
             .iter()
             .filter(|r| {
                 r.person_id.is_some()
@@ -329,7 +348,23 @@ impl Earlier {
                     || self.rejections.iter().any(|(f, _)| *f == r.id)
                     || self.covers.iter().any(|(_, f)| *f == r.id)
             })
-            .collect();
+            .collect()
+    }
+
+    /// Hand the decisions on to the new faces `ids` (stored from `new`, in order). Returns the earlier faces that gave theirs up.
+    async fn carry(
+        &self,
+        db: &mut sqlx::PgConnection,
+        model: &str,
+        new: &[NewFace],
+        ids: &[Uuid],
+        same_face: f32,
+    ) -> Result<Vec<Uuid>> {
+        if !self.carries() || new.is_empty() {
+            // Nothing to hand on, or nothing to hand it to: the person stays, the face is gone.
+            return Ok(Vec::new());
+        }
+        let decided = self.decided();
         let vectors: Vec<Option<Vec<f32>>> = decided
             .iter()
             .map(|r| r.embedding.as_deref().and_then(people_math::parse_literal))
@@ -349,54 +384,306 @@ impl Earlier {
                 embedding: f.embedding.as_deref().map(|v| (model, v)),
             })
             .collect();
+        let mut gave_up = Vec::new();
         for (i, from) in people_math::match_faces(&old, &fresh, same_face)
             .into_iter()
             .enumerate()
         {
             let Some(j) = from else { continue };
-            let (was, to) = (decided[j], ids[i]);
-            if let Some(person) = was.person_id {
-                sqlx::query("UPDATE faces SET person_id = $2, assigned_by = $3 WHERE id = $1")
-                    .bind(to)
-                    .bind(person)
-                    .bind(&was.assigned_by)
-                    .execute(&mut *db)
-                    .await?;
-            }
-            if was.not_face {
-                sqlx::query("UPDATE faces SET not_face = true WHERE id = $1")
-                    .bind(to)
-                    .execute(&mut *db)
-                    .await?;
-            }
-            for (_, person) in self.rejections.iter().filter(|(f, _)| *f == was.id) {
-                sqlx::query("INSERT INTO face_rejections (face_id, person_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                    .bind(to)
-                    .bind(person)
-                    .execute(&mut *db)
-                    .await?;
-            }
-            for (person, _) in self.covers.iter().filter(|(_, f)| *f == was.id) {
-                sqlx::query("UPDATE people SET cover_face_id = $2 WHERE id = $1")
-                    .bind(person)
-                    .bind(to)
-                    .execute(&mut *db)
-                    .await?;
-            }
-            if was.model != model {
-                // The earlier face of another model stays until the sweep removes it, without the decisions that moved on.
-                sqlx::query("DELETE FROM face_rejections WHERE face_id = $1")
-                    .bind(was.id)
-                    .execute(&mut *db)
-                    .await?;
-                sqlx::query("UPDATE faces SET person_id = NULL, assigned_by = 'auto', not_face = false WHERE id = $1")
-                    .bind(was.id)
-                    .execute(&mut *db)
-                    .await?;
-            }
+            self.hand_over(db, decided[j], ids[i], model).await?;
+            gave_up.push(decided[j].id);
+        }
+        Ok(gave_up)
+    }
+
+    /// A face the owner decided about that the small-face pass had found (or given its fingerprint to), and that this scan did not find again, is kept:
+    /// the scan of the preview cannot see it (that is why the pass exists), and a new recognizer or version of the model must not cost the owner what
+    /// they said about it. It becomes a face of this model without a fingerprint, at the same place and with the same decisions; the small-face pass, which
+    /// runs again for the photo, gives it its fingerprint in the same row.
+    async fn keep_small(
+        &self,
+        db: &mut sqlx::PgConnection,
+        asset_id: Uuid,
+        model: &str,
+        version: i32,
+        gave_up: &[Uuid],
+        stored: usize,
+    ) -> Result<()> {
+        let kept = self
+            .decided()
+            .into_iter()
+            .filter(|r| r.small && !gave_up.contains(&r.id));
+        for (k, was) in kept.enumerate() {
+            let (id,): (Uuid,) = sqlx::query_as(
+                "INSERT INTO faces (asset_id, owner_id, model, version, idx, box_x, box_y, box_w, box_h, landmarks, score, small)
+                 SELECT id, owner_id, $2, $3, $4, $5, $6, $7, $8, $9, $10, true FROM assets WHERE id = $1
+                 RETURNING id",
+            )
+            .bind(asset_id)
+            .bind(model)
+            .bind(version)
+            .bind((stored + k) as i16)
+            .bind(was.box_x)
+            .bind(was.box_y)
+            .bind(was.box_w)
+            .bind(was.box_h)
+            .bind(&was.landmarks)
+            .bind(was.score)
+            .fetch_one(&mut *db)
+            .await?;
+            self.hand_over(db, was, id, model).await?;
         }
         Ok(())
     }
+
+    /// Move what was decided about `was` to the new face `to` of `model`.
+    async fn hand_over(&self, db: &mut sqlx::PgConnection, was: &EarlierFace, to: Uuid, model: &str) -> Result<()> {
+        if let Some(person) = was.person_id {
+            sqlx::query("UPDATE faces SET person_id = $2, assigned_by = $3 WHERE id = $1")
+                .bind(to)
+                .bind(person)
+                .bind(&was.assigned_by)
+                .execute(&mut *db)
+                .await?;
+        }
+        if was.not_face {
+            sqlx::query("UPDATE faces SET not_face = true WHERE id = $1")
+                .bind(to)
+                .execute(&mut *db)
+                .await?;
+        }
+        for (_, person) in self.rejections.iter().filter(|(f, _)| *f == was.id) {
+            sqlx::query("INSERT INTO face_rejections (face_id, person_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                .bind(to)
+                .bind(person)
+                .execute(&mut *db)
+                .await?;
+        }
+        for (person, _) in self.covers.iter().filter(|(_, f)| *f == was.id) {
+            sqlx::query("UPDATE people SET cover_face_id = $2 WHERE id = $1")
+                .bind(person)
+                .bind(to)
+                .execute(&mut *db)
+                .await?;
+        }
+        if was.model != model {
+            // The earlier face of another model stays until the sweep removes it, without the decisions that moved on.
+            sqlx::query("DELETE FROM face_rejections WHERE face_id = $1")
+                .bind(was.id)
+                .execute(&mut *db)
+                .await?;
+            sqlx::query("UPDATE faces SET person_id = NULL, assigned_by = 'auto', not_face = false WHERE id = $1")
+                .bind(was.id)
+                .execute(&mut *db)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// A face the scan of a photo already holds, as the small-face pass needs to see it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownFace {
+    pub id: Uuid,
+    /// Left, top, width, height, fractions of the preview.
+    pub bbox: [f32; 4],
+    pub fingerprinted: bool,
+}
+
+/// The faces `(asset, model)` holds now, every row (also the ones marked "not a face": a box the owner threw out is not found again as a new one).
+pub async fn known_faces(db: impl PgExecutor<'_>, asset_id: Uuid, model: &str) -> Result<Vec<KnownFace>> {
+    let rows: Vec<(Uuid, f32, f32, f32, f32, bool)> = sqlx::query_as(
+        "SELECT id, box_x, box_y, box_w, box_h, embedding IS NOT NULL FROM faces WHERE asset_id = $1 AND model = $2 ORDER BY idx",
+    )
+    .bind(asset_id)
+    .bind(model)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, x, y, w, h, fingerprinted)| KnownFace {
+            id,
+            bbox: [x, y, w, h],
+            fingerprinted,
+        })
+        .collect())
+}
+
+/// Why a photo's small-face pass found nothing to add without having looked (stored in `face_scans.small_note`; the admin card counts them).
+pub const NOTE_EDITED: &str = "edited: the preview is of the edited picture";
+pub const NOTE_NOT_LARGER: &str = "the original has no more pixels than the preview needs";
+pub const NOTE_NO_CHEAP_DECODE: &str = "no decode of this file fits the memory bound";
+pub const NOTE_UNDECODABLE: &str = "the original could not be decoded";
+
+/// A photo whose scan has not been through the small-face pass of `small_version`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SmallCandidate {
+    pub asset_id: Uuid,
+    pub owner_id: Uuid,
+    pub original_key: String,
+    pub original_name: String,
+    pub size_bytes: i64,
+    /// The photo's displayed size (the file's, while it has no recipe).
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub edited: bool,
+}
+
+/// The next photo the small-face pass has not looked at: scanned by `(model, version)`, visible, with its preview, not in `skip` (those failed in this
+/// process and are not tried again until it restarts). `None` when everything is covered. No order: every photo is visited once.
+pub async fn next_small_candidate(
+    db: impl PgExecutor<'_>,
+    model: &str,
+    version: i32,
+    small_version: i32,
+    skip: &[Uuid],
+) -> Result<Option<SmallCandidate>> {
+    Ok(sqlx::query_as(
+        "SELECT a.id AS asset_id, a.owner_id, a.original_key, a.original_name, a.size_bytes, a.width, a.height,
+                a.recipe IS NOT NULL AS edited
+         FROM face_scans s JOIN assets a ON a.id = s.asset_id
+         WHERE s.model = $1 AND s.version = $2 AND s.small_version IS DISTINCT FROM $3
+           AND a.thumbhash IS NOT NULL AND a.primary_id IS NULL AND a.purging_at IS NULL AND a.deleted_at IS NULL
+           AND a.id <> ALL($4)
+         LIMIT 1",
+    )
+    .bind(model)
+    .bind(version)
+    .bind(small_version)
+    .bind(skip)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// What the small-face pass found in one photo, apart from what the scan already held.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SmallFound {
+    /// A stored face without a fingerprint that the larger picture showed big enough: it gets the fingerprint, and a better box and landmarks, and keeps its row (and so its person).
+    pub upgrades: Vec<(Uuid, NewFace)>,
+    /// Faces the preview pass did not find.
+    pub added: Vec<NewFace>,
+}
+
+/// Record the small-face pass of a photo: the faces it found (see [`SmallFound`]), or none, and `note` for why it did not look (`None` when it did).
+/// Nothing is written unless the photo still has the scan `(model, version)` the pass started from, no edit recipe and is not being deleted; a rescan or an edit
+/// that came meanwhile has its own result and the photo is simply visited again. Returns whether it was recorded.
+pub async fn store_small(
+    db: &PgPool,
+    asset_id: Uuid,
+    model: &str,
+    version: i32,
+    small_version: i32,
+    found: &SmallFound,
+    note: Option<&str>,
+) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    // The scan row first, as `store` does: its lock serialises this with a rescan of the same photo.
+    let recorded = sqlx::query(
+        "UPDATE face_scans s SET small_version = $4, small_faces = $5, small_note = $6
+         FROM assets a
+         WHERE s.asset_id = $1 AND s.model = $2 AND s.version = $3 AND a.id = s.asset_id
+           AND a.purging_at IS NULL AND ($6::text IS NOT NULL OR a.recipe IS NULL)",
+    )
+    .bind(asset_id)
+    .bind(model)
+    .bind(version)
+    .bind(small_version)
+    .bind((found.added.len() + found.upgrades.len()) as i32)
+    .bind(note)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if recorded == 0 {
+        return Ok(false);
+    }
+    let (next,): (i32,) =
+        sqlx::query_as("SELECT coalesce(max(idx), -1) + 1 FROM faces WHERE asset_id = $1 AND model = $2")
+            .bind(asset_id)
+            .bind(model)
+            .fetch_one(&mut *tx)
+            .await?;
+    for (id, f) in &found.upgrades {
+        sqlx::query(
+            "UPDATE faces SET box_x = $2, box_y = $3, box_w = $4, box_h = $5, landmarks = $6, score = $7, embedding = $8::text::halfvec, small = true
+             WHERE id = $1 AND asset_id = $9 AND embedding IS NULL",
+        )
+        .bind(id)
+        .bind(f.bbox[0])
+        .bind(f.bbox[1])
+        .bind(f.bbox[2])
+        .bind(f.bbox[3])
+        .bind(f.landmarks.to_vec())
+        .bind(f.score)
+        .bind(f.embedding.as_deref().map(pg_literal))
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for (i, f) in found.added.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO faces (asset_id, owner_id, model, version, idx, box_x, box_y, box_w, box_h, landmarks, score, embedding, small)
+             SELECT id, owner_id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::halfvec, true FROM assets WHERE id = $1",
+        )
+        .bind(asset_id)
+        .bind(model)
+        .bind(version)
+        .bind(next as i16 + i as i16)
+        .bind(f.bbox[0])
+        .bind(f.bbox[1])
+        .bind(f.bbox[2])
+        .bind(f.bbox[3])
+        .bind(f.landmarks.to_vec())
+        .bind(f.score)
+        .bind(f.embedding.as_deref().map(pg_literal))
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !found.upgrades.is_empty() || found.added.iter().any(|f| f.embedding.is_some()) {
+        people::request_for_asset(&mut tx, asset_id).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// How far the small-face pass has got, for the admin card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub struct SmallProgress {
+    /// Photos the pass has been through (looked at or skipped with a note) and photos scanned by the current model that it applies to.
+    pub scanned: i64,
+    pub total: i64,
+    /// Of the scanned ones: skipped with a note (not looked at).
+    pub skipped: i64,
+    /// Faces the pass added or gave a fingerprint to.
+    pub faces: i64,
+}
+
+pub async fn small_progress(
+    db: impl PgExecutor<'_>,
+    owner: Option<Uuid>,
+    model: &str,
+    version: i32,
+    small_version: i32,
+) -> Result<SmallProgress> {
+    let (scanned, total, skipped, faces): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE s.small_version = $4), count(*),
+                count(*) FILTER (WHERE s.small_version = $4 AND s.small_note IS NOT NULL),
+                coalesce(sum(s.small_faces) FILTER (WHERE s.small_version = $4), 0)::bigint
+         FROM face_scans s JOIN assets a ON a.id = s.asset_id
+         WHERE s.model = $2 AND s.version = $3 AND ($1::uuid IS NULL OR a.owner_id = $1)
+           AND a.deleted_at IS NULL AND a.primary_id IS NULL AND a.thumbhash IS NOT NULL",
+    )
+    .bind(owner)
+    .bind(model)
+    .bind(version)
+    .bind(small_version)
+    .fetch_one(db)
+    .await?;
+    Ok(SmallProgress {
+        scanned,
+        total,
+        skipped,
+        faces,
+    })
 }
 
 /// Queue a `faces` job at backfill priority for every visible photo that has a preview and has not been scanned by
@@ -442,6 +729,12 @@ pub async fn forget_and_requeue(db: &PgPool, asset_id: Uuid, version: i32, reque
     .bind(asset_id)
     .execute(&mut *tx)
     .await?;
+    // What is left was decided about: kept to be handed to the new scan's faces, but its place is the old picture's. A small face whose place is not found again in
+    // the new picture is gone with it; it is not carried across the edit as a face of the model (`Earlier::keep_small`).
+    sqlx::query("UPDATE faces SET small = false WHERE asset_id = $1 AND small")
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await?;
     let forgot = sqlx::query("DELETE FROM face_scans WHERE asset_id = $1")
         .bind(asset_id)
         .execute(&mut *tx)
@@ -630,6 +923,22 @@ mod tests {
             assert!(sql.contains(&format!("WHERE model = '{}'", m.name)), "{}", m.name);
             assert!(sql.contains(m.index_name), "{}", m.name);
             assert!(sql.contains(&format!("(embedding::{})", m.halfvec())), "{}", m.name);
+        }
+    }
+
+    #[test]
+    fn the_small_faces_setting_is_read_strictly() {
+        for on in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(small_faces_from(Some(on)).unwrap(), "{on:?}");
+        }
+        for off in ["0", "false", "No", "off", "", "  "] {
+            assert!(!small_faces_from(Some(off)).unwrap(), "{off:?}");
+        }
+        assert!(!small_faces_from(None).unwrap());
+        // Unlike FACES_ENABLED, a typo is an error that names the variable, not a quiet "off".
+        for bad in ["2", "enabled", "y", "tru"] {
+            let e = small_faces_from(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("FACES_SMALL_FACES") && e.contains(bad), "{e}");
         }
     }
 

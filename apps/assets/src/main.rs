@@ -77,6 +77,8 @@ async fn main() -> Result<()> {
     let search = Arc::new(search::SearchState::from_env()?);
     // An unknown FACES_RECOGNIZER, or an InsightFace one without FACES_ACCEPT_INSIGHTFACE_LICENSE, stops the service here (also with faces off).
     let faces_model = cyanotype_core::faces::Model::from_env()?;
+    // FACES_SMALL_FACES is the worker's to act on, but a value that is not a yes or a no stops this service too (the admin card shows it).
+    cyanotype_core::faces::small_faces_from_env()?;
     // The check reads SigLIP 2's embeddings: with another search model there is nothing to read them with, and Pets is off.
     let pets_enabled =
         cyanotype_core::pets::enabled() && cyanotype_clip::zeroshot::PetCheck::for_model(search.model).is_some();

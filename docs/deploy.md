@@ -594,6 +594,10 @@ worker downloads the one you chose from Hugging Face on its first faces job, che
 an error and tries again later (nothing else waits for it). Migration 0039 only adds two empty indexes. Switching scans every photo again in the background and keeps people, names and corrections;
 set `FACES_RECOGNIZER` back (or unset it) to return.
 
+**Small faces, opt in.** `FACES_SMALL_FACES=1` (worker and assets service, default `0`) makes the worker read each original once more, after everything else, and look for faces that are too small for
+the 1440 px preview. Read `docs/faces.md`, "Small faces, opt in", first: it costs hours of background CPU for a big library and each job holds about 130 to 220 MB of the worker's memory budget.
+Migration 0041 only adds columns. A value that is not a yes or a no stops both services at start. Switching it off stops new work and leaves what it found.
+
 ## Dogs and cats in photos (on by default)
 
 Finding the dogs and cats in photos (`docs/pets.md`: a Pets view, the words "dog" and "cat" in a search, a pets filter and smart-album rule) is **on**: it needs nothing from
