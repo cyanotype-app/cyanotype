@@ -1232,6 +1232,14 @@ export type CheckResponse =
   | { status: "exists"; asset_id: string }
   | { status: "upload"; upload_id: string; part_size: number; parts: PartUrl[]; uploaded: DonePart[] };
 
+/** POST /assets/check/known: one entry per file asked about, in order. `known` only when the library holds exactly one live asset with that name, size and modified time (docs/import.md). */
+export interface KnownRequest {
+  files: { filename: string; size_bytes: number; file_modified_at: string }[];
+}
+export interface KnownResponse {
+  files: { known: boolean; asset_id?: string }[];
+}
+
 /** A non-2xx response (or a network failure, status 0). `message` is the server's `{"error": ...}` text when present. */
 export class ApiError extends Error {
   readonly status: number;
@@ -2014,6 +2022,8 @@ export const api = {
   getText: (id: string) => request<PhotoText>(`/assets/${encodeURIComponent(id)}/text`),
   /** Dedupe + part URLs. Defaults to the proxy transport, the only one a browser can use. */
   checkUpload: (req: CheckRequest) => request<CheckResponse>("/assets/check", json({ transport: "proxy", ...req })),
+  /** The upload pre-check: which of these files (name, size, modified time) the library already has. At most 200 per call; 404 from a server that predates it. */
+  checkKnown: (req: KnownRequest) => request<KnownResponse>("/assets/check/known", json(req)),
   takeoutPlan: (paths: string[]) => request<TakeoutPlan>("/assets/takeout/plan", json({ paths })),
   /** `url` is a `parts[].url` from `checkUpload` (relative, same origin). */
   putPart,

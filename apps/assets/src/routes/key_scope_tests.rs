@@ -29,6 +29,7 @@ const ID: &str = "00000000-0000-4000-8000-000000000001";
 /// (method, path template, who). `{x}` placeholders are filled with a valid-looking value.
 const ROUTES: &[(&str, &str, Who)] = &[
     ("POST", "/assets/check", Import),
+    ("POST", "/assets/check/known", Import),
     ("POST", "/assets/complete", Import),
     ("PUT", "/assets/uploads/{upload_id}/parts/{number}", Import),
     ("DELETE", "/assets/uploads/{upload_id}", Import),

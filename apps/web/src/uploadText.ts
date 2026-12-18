@@ -31,11 +31,16 @@ export const processed = (s: Pick<Summary, "finished" | "stopped">): number => s
 /** "Uploading 128 of 340". */
 export const uploadingTitle = (s: Pick<Summary, "finished" | "stopped" | "total">): string => `Uploading ${processed(s)} of ${s.total}`;
 
-/** "26 already in library · 2 failed · 3 canceled"; once the batch ends the added count leads (while it runs the title says how far it is). */
-export function countsLine(s: Pick<Summary, "active" | "done" | "duplicate" | "failed" | "stopped" | "canceled">): string {
+/**
+ * "26 already in library · 2 failed · 3 canceled"; once the batch ends the added count leads (while it runs the title says how far it is).
+ * Files skipped by name, size and date count as already in the library, with how many of them were not read: "412 already in library · 380 of them not re-read".
+ */
+export function countsLine(s: Pick<Summary, "active" | "done" | "duplicate" | "known" | "failed" | "stopped" | "canceled">): string {
   const parts: string[] = [];
   if (!s.active && s.done) parts.push(`${s.done} added`);
-  if (s.duplicate) parts.push(`${s.duplicate} already in library`);
+  const inLibrary = s.duplicate + s.known;
+  if (inLibrary) parts.push(`${inLibrary} already in library`);
+  if (s.known) parts.push(`${s.known} of them not re-read`);
   if (s.failed) parts.push(`${s.failed} failed`);
   if (s.canceled) parts.push(`${s.canceled} canceled`);
   if (s.stopped) parts.push(`${s.stopped} not started`);
@@ -82,6 +87,7 @@ export function rowLabel(i: Pick<UploadItem, "status" | "progress" | "error">): 
       return "Waiting";
     case "hashing":
       return `Reading ${Math.round(i.progress * 100)}%`;
+    case "precheck":
     case "checking":
       return "Checking";
     case "ready":
@@ -92,6 +98,8 @@ export function rowLabel(i: Pick<UploadItem, "status" | "progress" | "error">): 
       return "Added";
     case "duplicate":
       return "Already in library";
+    case "known":
+      return "Already in library (not re-read)";
     case "failed":
       return `Failed: ${i.error ?? "upload error"}`;
     case "stopped":
@@ -111,6 +119,15 @@ export const cancelLabel = (name: string): string => `Cancel upload of ${name}`;
 /** The confirm step of "Cancel all": what it says it will do, and what stays. */
 export const cancelAllPrompt = (remaining: number): string =>
   `Cancel the ${remaining} uploads that have not finished? Files already added stay in your library.`;
+
+/** "Verify 380 skipped files": reads them and checks their content against the library. */
+export const verifyLabel = (n: number): string => `Verify ${n} skipped ${n === 1 ? "file" : "files"}`;
+
+/** One row's button: its name says which file. */
+export const verifyOneLabel = (name: string): string => `Verify ${name} by reading it`;
+
+/** What the tray says about skipped files, once there are any: the trade-off in one sentence. */
+export const skippedNote = "Matched by name, size and date, without reading the files. Verify reads them to be sure.";
 
 /** "Retry 3 canceled". */
 export const retryCanceledLabel = (n: number): string => `Retry ${n} canceled`;

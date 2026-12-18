@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError, type CheckResponse } from "../api";
+import { api, ApiError, type CheckResponse, type KnownRequest } from "../api";
 import type { QueueDeps } from "./queue";
 import { UploadProvider, useUploads } from "./UploadProvider";
 import { UploadTray } from "./UploadTray";
@@ -264,5 +264,49 @@ describe("UploadTray details", () => {
     expect(remove.mock.calls.some((c) => c[0] === "beforeunload")).toBe(true);
     act(() => screen.getByRole("button", { name: "Clear" }).click());
     expect(screen.queryByRole("region", { name: "Uploads" })).not.toBeInTheDocument();
+  });
+});
+
+describe("UploadTray skipped files", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "usage").mockRejectedValue(new Error("no limits here"));
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const mtime = (name: string, size: number) => new File([new Uint8Array(size)], name, { lastModified: Date.UTC(2021, 1, 3) });
+  const skipDeps = (): QueueDeps => ({
+    api: {
+      checkKnown: vi.fn(async (req: KnownRequest) => ({ files: req.files.map((f) => (f.filename === "NEW.CR3" ? { known: false } : { known: true, asset_id: "lib" })) })),
+      checkUpload: vi.fn(async (r) => (r.filename === "A.CR3" ? ({ status: "exists", asset_id: "lib" } as const) : upload(10))),
+      putPart: vi.fn(async () => ({ etag: '"e"' })),
+      completeUpload: vi.fn(async () => ({ asset_id: "a" })),
+    },
+    hash: async () => sha,
+    delay: async () => {},
+  });
+
+  it("says which files were not re-read, counts them apart, and Verify reads them", async () => {
+    const deps = skipDeps();
+    render(
+      <UploadProvider deps={deps}>
+        <Adder files={[mtime("A.CR3", 5), mtime("B.CR3", 5), mtime("NEW.CR3", 5)]} />
+        <UploadTray />
+      </UploadProvider>,
+    );
+    act(() => screen.getByRole("button", { name: "add" }).click());
+    expect(await screen.findByText("Uploads finished")).toBeInTheDocument();
+    expect(screen.getByText("1 added · 2 already in library · 2 of them not re-read")).toBeInTheDocument();
+    expect(screen.getAllByText("Already in library (not re-read)")).toHaveLength(2);
+    expect(screen.getByText(/without reading the files/)).toBeInTheDocument();
+    expect(deps.api.checkUpload).toHaveBeenCalledTimes(1); // NEW.CR3 only
+    // One row's Verify reads just that file; its content says the library has it.
+    await userEvent.click(screen.getByRole("button", { name: "Verify A.CR3 by reading it" }));
+    await waitFor(() => expect(screen.getByText("1 added · 2 already in library · 1 of them not re-read")).toBeInTheDocument());
+    expect(screen.getByText("Already in library")).toBeInTheDocument();
+    // The batch control reads the rest.
+    await userEvent.click(screen.getByRole("button", { name: "Verify 1 skipped file" }));
+    await waitFor(() => expect(screen.getByText("2 added · 1 already in library")).toBeInTheDocument()); // B.CR3 differed (the fake says so) and was uploaded
+    expect(screen.queryByRole("button", { name: /Verify/ })).not.toBeInTheDocument();
+    expect(deps.api.checkUpload).toHaveBeenCalledTimes(3);
   });
 });
