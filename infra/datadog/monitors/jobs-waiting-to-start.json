@@ -1,0 +1,23 @@
+{
+  "name": "[Cyanotype] Jobs waiting long to start",
+  "type": "query alert",
+  "query": "avg(last_30m):max:cyanotype.jobs.queue_wait.95percentile{class:normal,!kind:burst} > 600000",
+  "message": "{{#is_alert}}Half an hour of jobs have waited more than 10 minutes (p95) between becoming runnable and a worker starting them.{{/is_alert}}\n{{#is_warning}}Jobs are waiting more than 5 minutes to start.{{/is_warning}}\nThis is how long jobs *waited*; `Oldest queued job older than 30 minutes` is how long the oldest one has been waiting now. A big import queues thousands of thumbnails and waits legitimately: compare with throughput on the dashboard. A wait that stays near the 30 s poll while the queue is short means notifications are not arriving (check `cyanotype.queue.wakeups` by source: mostly `poll` and few `notify`, and `Job listener reconnects`). Thresholds are untuned guesses.",
+  "tags": [
+    "team:cyanotype",
+    "app:cyanotype",
+    "service:cyanotype-worker"
+  ],
+  "priority": null,
+  "options": {
+    "thresholds": {
+      "critical": 600000,
+      "warning": 300000
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "notify_audit": false,
+    "require_full_window": false,
+    "renotify_interval": 0
+  }
+}

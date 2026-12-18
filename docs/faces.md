@@ -63,23 +63,36 @@ stores faces (`people_runs.requested_at`), and the loop in `apps/worker/src/peop
 only when no thumbnail, metadata, embed, text or other foreground job is runnable. A request made while a run is going stays wanted. On start and
 hourly, owners with fingerprinted faces and no run on record (faces stored before People existed) are asked once. A run does this, in order:
 
+0. **Repairing doubles.** A person with two or more faces in one photo, where at least one was put there by an earlier run (`assigned_by = 'auto'`), is a certain
+   mistake: two faces in one photo are two people. The faces the owner put there stay, and the automatic others are unassigned; if the owner put none, the
+   automatic face most similar to the centre of the person stays and the other automatic ones are unassigned. The centre is the mean of the person's faces in
+   photos that have no such conflict (the faces in question would pull it towards the mistake); a person with nothing else uses the mean of the faces in question.
+   No rejection is written (it was not the owner's decision); steps 1 and 3 keep the faces from rejoining, and the freed faces are grouped again in this run (into
+   someone else, or they wait). Only live photos that are not stack members are looked at, like the rest of the run. The count is `repaired` in the log line and
+   the `people.repaired` metric (it is not stored in `people_runs`: no column for it, and the run table is only read for its state).
 1. **Joining people already known.** Every unassigned, fingerprinted face of a live photo asks the model's HNSW index (the same expression and
    predicate as the migration, with the search's iterative-scan settings, because most of the index is other owners' and assigned faces) for its 12
    nearest faces that have a person. It joins the person of the single most similar one when that is at least **0.60**, the next person is at least
    **0.08** behind, and the face was not rejected from that person. All decisions are made against the people as they were when the run began (a
-   face that joins now is not an anchor for the next), then applied.
+   face that joins now is not an anchor for the next), then applied. **A face never joins a person who already has a face in its photo**, and when two faces of one photo
+   would join the same person only the more similar one does (the other stays unassigned for a later run).
 2. **Grouping the rest.** The still unassigned faces get a 12-nearest-neighbours graph among themselves; edges are pairs at least **0.55** alike. Edges
    are taken strongest first, and two groups join only if **no photo is in both** (two faces in one photo are two people) and the cosine of their
    centres (the mean fingerprint of each) is at least **0.50**: a single link joins strangers' chains through look-alikes, a centre does not.
 3. **What a group becomes.** A group of two or more faces whose centre is at least **0.55** from exactly one known person (none of its faces
-   rejected from them) joins that person; if two people are that near it is left alone. Otherwise a group of at least **3 faces from at least 2
+   rejected from them) joins that person (the faces whose photo the person already has a face in stay out, and when two groups share a photo and both join the same person, only
+   the face more similar to the person's centre joins); if two people are that near it is left alone. Otherwise a group of at least **3 faces from at least 2
    photos** becomes a new unnamed person. Smaller or uncertain groups stay unassigned until they grow.
 4. Unnamed people left without any face are removed. **Named people are never deleted or merged automatically.**
 
 **The owner's decisions always win.** A face the owner put in a person (`assigned_by = 'user'`) is never moved; a face is never assigned to a person it
 was rejected from; every write of a run is guarded in SQL (`person_id IS NULL AND NOT EXISTS (rejection)`), so a decision made while a run is going
-is not overwritten. Faces without a fingerprint (under 32 px) are never grouped. Automatic assignments are not revisited: a wrong one is fixed with
-"Not this person", which also stops it coming back.
+is not overwritten. Faces without a fingerprint (under 32 px) are never grouped. Automatic assignments are not revisited, with one exception: a person's second
+face in the same photo is a certain mistake and the run undoes the automatic ones (step 0, never a face the owner placed); any other wrong one is fixed with
+"Not this person", which also stops it coming back. The owner is not held to the one-face-per-photo rule: they may put two faces of one photo in one person (a
+mirror, a photo of a photo) and that is neither blocked nor undone, and the rule only limits what the run and the suggestions do on their own. "Is this X?"
+suggestions and the pending counts leave out faces whose photo already has a face of that person (the write guards of the run are the same check in SQL, so a
+decision made while a run is going still wins).
 
 ### A new scan keeps the decisions
 
@@ -180,7 +193,7 @@ All of it is the owner's own session (or API key) and nothing else:
 | `GET /assets/people/{id}/faces?limit&cursor` | The faces a cover can be chosen from (`{face_id, asset_id, box, preview_url}`, largest and most confident first, in photos this session may see), `next_cursor` while there are more: the picker of **Change cover**. |
 | `GET /assets/people/{id}/photos?limit&cursor` | The person's photos, same items and keyset paging as `GET /assets`. |
 | `POST /assets/people/{id}/faces/remove {asset_ids?, face_ids?}` | "Not this person": the faces become unassigned and a rejection is written. |
-| `GET /assets/people/{id}/suggestions` | "Is this X?": unassigned faces at least 0.45 like the person's centre, best first, none rejected. |
+| `GET /assets/people/{id}/suggestions` | "Is this X?": unassigned faces at least 0.45 like the person's centre, best first, none rejected, none from a photo where the person already has a face. |
 | `POST /assets/faces/{id}/assign {person_id}` or `{new: true, name?}`, `POST /assets/faces/{id}/reject {person_id}` | Accept a suggestion or name a face; refuse one. Moving a face from a person rejects it from them. |
 | `POST /assets/faces/{id}/not-a-face`, `DELETE` the same | "Not a face" and its undo, see below. `POST` answers `{person_id}`, the person the detection was in (or null). |
 | `GET /assets/{id}/faces` | `{items, dismissed}`: the faces in one photo and their people (the faces drawn on the photo in the viewer, and the named people of its Info panel). Faces of hidden people are left out of `items`, and so are detections marked not a face, which are in `dismissed` (`[{id, box}]`) so they can be brought back. |
@@ -624,7 +637,9 @@ Metrics (`docs/observability.md`): `cyanotype.faces.model_loaded` (gauge, tag `m
 - `crates/cyanotype-core/tests/people.rs`: **switching the recognizer** (SFace to MobileFaceNet and back, half way to ResNet-50 and back to SFace: after every rescanned photo the owner's view, people, names, counts, who decided, rejections, not-a-face marks
   and covers, is identical; and the grouping run in the middle changes nothing); a rescan after a rotate, a version change and a model change keeps people, rejections and covers; grouping makes people only
   from enough faces; a new face joins the right person and never one it was rejected from; the owner's decisions win and other owners are invisible; faces of one
-  photo are never one person; the queue (quiet period, queued scans, newer requests); suggestions; cascades; `delete_all`; the HNSW index is used. `people_math`
+  photo are never one person; one person never gets two faces of a photo from a run (a join, a group joining, two faces or two groups competing for the same person, for every
+  recognizer), doubles are repaired (automatic with automatic keeps the closer, the owner's face stays over an automatic one, the owner's own pair is left alone, no rejection)
+  and suggestions and pending counts skip such photos; the queue (quiet period, queued scans, newer requests); suggestions; cascades; `delete_all`; the HNSW index is used (also by the suggestion and pending statements, with the photo check an index lookup). `people_math`
   has the unit tests of the arithmetic. Web: `peopleText.test.ts`, `People.test.tsx`, `PersonPage.test.tsx`, `FaceChips.test.tsx` and `e2e/people-layout.spec.ts`
   (phone widths 320 to 414, desktop, dark).
 - People in search, albums and bulk actions: `query_parse.rs` (unit: the name rules above), `routes/people_tests.rs` (the person's timeline and its paging, the `person`
